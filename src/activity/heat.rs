@@ -472,6 +472,7 @@ mod tests {
             source: "fixture".into(),
             parent: None,
             path: None,
+            ..Event::default()
         }
     }
 
@@ -726,7 +727,17 @@ mod tests {
             for _ in 0..frames {
                 let tint = Tint::new(&history, now);
                 let tint = heat.then_some(&tint);
-                std::hint::black_box(build_scene(&shown, &lay, 0, 0.0, now, tint));
+                std::hint::black_box(build_scene(
+                    &shown,
+                    &lay,
+                    0,
+                    0.0,
+                    now,
+                    tint,
+                    super::super::HeightMode::Actions,
+                    crate::pixels::Theme::Midnight,
+                    super::super::height_cap(&lay),
+                ));
             }
             started.elapsed().as_secs_f64() * 1000.0 / f64::from(frames)
         };
@@ -747,8 +758,28 @@ mod tests {
         let lay = layout(&shown, 1.0);
         let history = demo_history(now);
         let tint = Tint::new(&history, now);
-        let (_, plain) = build_scene(&shown, &lay, 0, 0.0, now, None);
-        let (_, heated) = build_scene(&shown, &lay, 0, 0.0, now, Some(&tint));
+        let (_, plain) = build_scene(
+            &shown,
+            &lay,
+            0,
+            0.0,
+            now,
+            None,
+            super::super::HeightMode::Actions,
+            crate::pixels::Theme::Midnight,
+            super::super::height_cap(&lay),
+        );
+        let (_, heated) = build_scene(
+            &shown,
+            &lay,
+            0,
+            0.0,
+            now,
+            Some(&tint),
+            super::super::HeightMode::Actions,
+            crate::pixels::Theme::Midnight,
+            super::super::height_cap(&lay),
+        );
         assert_eq!(plain.vertices, heated.vertices, "heat moves nothing");
         assert_eq!(plain.faces.len(), heated.faces.len());
         let colours = |mesh: &crate::Mesh3D| {

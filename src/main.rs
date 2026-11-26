@@ -28,7 +28,7 @@ impl Terminal {
     fn enter() -> std::io::Result<Self> {
         use crossterm::{
             cursor::Hide,
-            event::EnableFocusChange,
+            event::{EnableFocusChange, EnableMouseCapture},
             execute,
             terminal::{enable_raw_mode, EnterAlternateScreen},
         };
@@ -39,7 +39,8 @@ impl Terminal {
             std::io::stdout(),
             EnterAlternateScreen,
             Hide,
-            EnableFocusChange
+            EnableFocusChange,
+            EnableMouseCapture
         )?;
         Ok(guard)
     }
@@ -48,13 +49,14 @@ impl Drop for Terminal {
     fn drop(&mut self) {
         use crossterm::{
             cursor::Show,
-            event::DisableFocusChange,
+            event::{DisableFocusChange, DisableMouseCapture},
             execute,
             terminal::{disable_raw_mode, LeaveAlternateScreen},
         };
         let _ = disable_raw_mode();
         let _ = execute!(
             std::io::stdout(),
+            DisableMouseCapture,
             DisableFocusChange,
             Show,
             LeaveAlternateScreen
@@ -281,17 +283,21 @@ Usage: systemscape [--demo | --hosts FILE] [--alerts FILE] [--record] [--no-mark
 
 Telemetry: one labelled 3D ridge per channel, GPUs split per card; older left, now right.
            Space holds/resumes flight, arrows steer, +/- zoom, 0 reset, f flat view, q quits.
-           m shows or hides activity marks on the time axis (commits, errors, agent calls).
+           ,/. (or [/]) scrubs a vertical time slice, a auto-ranges channels, j/k spotlights a ridge,
+           w cycles time window (2h/6h/24h/7d from --record), m toggles activity marks.
            A label pulses with a triangle when its value rises above its own 2 h band.
-           With a hosts file, other machines appear too: Tab or 1-9 picks the host shown.
+           With a hosts file, Tab or 1-9 picks the host shown; v compares all hosts at once.
 Activity: a city of recorded work. District = project, tower = session, floor = action.
           Space follows live work or holds, j/k session, Enter or f detail view (j/k record,
-          Enter source), [/] day, arrows steer, +/- zoom, 0 reset, h strip, ? sources, q quits.
+          n/N next error/commit/prompt, Enter source), / search, x filter (all/active/errors),
+          t height mode (actions/tokens/time), z timezone (UTC/local/24h), [/] day, arrows steer,
+          +/- zoom, 0 reset, h strip, ? sources, q quits.
           b delegation arcs, c shared-file roads, g yesterday's skyline, e heat from a
           recorded history. r replays the day: Space play/pause, ,/. record, </> speed,
           Home/End, Esc or r back to live.
-Both views: ! lists alert rules. They pause while their tmux window is not on screen, and
-slow down while visible but unfocused.
+Both views: C cycles colour theme (Midnight/Obsidian/Amber/Frost), ! lists alert rules.
+            They pause while their tmux window is not on screen, and slow down while visible
+            but unfocused.
 
   --demo     synthetic fixture; activity demo never opens agent histories
   --hosts    hosts file to watch (default $XDG_CONFIG_HOME/systemscape/hosts.toml, if present)

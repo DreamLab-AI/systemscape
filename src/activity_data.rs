@@ -12,11 +12,11 @@ use std::time::{Duration, Instant, SystemTime};
 use walkdir::WalkDir;
 
 const READ_LIMIT: usize = 1024 * 1024;
-const FILE_LIMIT: usize = 256;
-const EVENT_LIMIT: usize = 5000;
-const WALK_LIMIT: usize = 32768;
+const FILE_LIMIT: usize = 2048;
+const EVENT_LIMIT: usize = 25_000;
+const WALK_LIMIT: usize = 65_536;
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
 pub struct Event {
     pub key: String,
     pub at: String,
@@ -32,6 +32,12 @@ pub struct Event {
     /// The file a tool call was given, whole: `text` is cut to 240 characters.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Model name reported by the harness, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Token count reported for the turn/message, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
 }
 
 /// A file path as recorded, without controls, capped at 1,024 characters.
@@ -134,6 +140,8 @@ struct Source {
 struct Context {
     session: String,
     project: String,
+    model: String,
+    last_usage_msg: String,
 }
 struct State {
     identity: (u64, u64),
@@ -164,7 +172,9 @@ fn identity(m: &fs::Metadata) -> (u64, u64) {
 fn tool_detail(input: &Value) -> String {
     for key in [
         "file_path",
+        "Path",
         "command",
+        "CommandLine",
         "cmd",
         "pattern",
         "query",
@@ -173,6 +183,7 @@ fn tool_detail(input: &Value) -> String {
         "skill",
         "description",
         "prompt",
+        "Prompt",
     ] {
         match &input[key] {
             // A multi-line script is known by its first line.
@@ -189,7 +200,78 @@ fn tool_detail(input: &Value) -> String {
             _ => {}
         }
     }
-    String::new()
+    // Messaging / delegation tools (e.g. SendMessage): surface recipient and topic.
+    let target = ["to", "recipient", "Recipient", "target", "subagent_type"]
+        .iter()
+        .find_map(|k| input[*k].as_str().map(str::trim).filter(|s| !s.is_empty()));
+    let body = [
+        "summary", "subject", "message", "Message", "content", "text",
+    ]
+    .iter()
+    .find_map(|k| {
+        input[*k]
+            .as_str()
+            .and_then(|s| s.trim().lines().next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    });
+    match (target, body) {
+        (Some(to), Some(msg)) => format!("→ {to}: {msg}"),
+        (Some(to), None) => format!("→ {to}"),
+        (None, Some(msg)) => msg.to_owned(),
+        (None, None) => String::new(),
+    }
+}
+
+/// Strip noisy leading `cd <dir> &&` / `cd <dir>;` boilerplate from shell tool
+/// summaries for compact callout and strip display, while keeping the raw
+/// command intact in `Event::text` and the detail view.
+pub fn compact_action(text: &str) -> String {
+    let Some((tool, rest)) = text.split_once(' ') else {
+        return text.to_owned();
+    };
+    let lower = tool.to_ascii_lowercase();
+    if !["bash", "exec_command", "shell", "run_command"].contains(&lower.as_str()) {
+        return text.to_owned();
+    }
+    let mut cmd = rest.trim();
+    for _ in 0..3 {
+        if !cmd.starts_with("cd ") {
+            break;
+        }
+        let next = cmd
+            .find(" && ")
+            .map(|i| &cmd[i + 4..])
+            .or_else(|| cmd.find("; ").map(|i| &cmd[i + 2..]));
+        match next.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(after) => cmd = after,
+            None => break,
+        }
+    }
+    format!("{tool} {cmd}")
+}
+
+/// Shorten a raw model ID for compact UI display (e.g. `claude-opus-4-5-20251101` -> `opus-4-5`).
+pub fn short_model(raw: &str) -> String {
+    let s = raw.trim();
+    let s = s.strip_prefix("claude-").unwrap_or(s);
+    // Drop trailing 8-digit date stamp such as `-20251101`.
+    let trimmed = match s.rsplit_once('-') {
+        Some((head, tail)) if tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => s,
+    };
+    clean(trimmed).chars().take(24).collect()
+}
+
+/// Format a token total concisely (`1.2M`, `42k`, `850`).
+pub(crate) fn format_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M tok", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.0}k tok", n as f64 / 1_000.0)
+    } else {
+        format!("{n} tok")
+    }
 }
 
 /// First line of the first quoted string in a snippet of code, with its
@@ -251,11 +333,27 @@ fn normalise(row: &Value, source: &Source, ctx: &mut Context) -> Vec<Event> {
     if source.family == "codex" && row["type"] == "session_meta" {
         ctx.session = string(&payload["id"]).to_owned();
         ctx.project = string(&payload["cwd"]).to_owned();
+        if let Some(m) = payload["model"].as_str().filter(|s| !s.is_empty()) {
+            ctx.model = short_model(m);
+        }
+    }
+    if source.family == "codex" && row["type"] == "turn_context" {
+        if let Some(m) = payload["model"].as_str().filter(|s| !s.is_empty()) {
+            ctx.model = short_model(m);
+        }
+    }
+    if source.family == "claude" {
+        if let Some(m) = row["message"]["model"]
+            .as_str()
+            .filter(|s| !s.is_empty() && !s.starts_with('<'))
+        {
+            ctx.model = short_model(m);
+        }
     }
     if let Some(cwd) = row["cwd"].as_str() {
         ctx.project = cwd.to_owned();
     }
-    let Some(at) = stamp(&row["timestamp"]) else {
+    let Some(at) = stamp(&row["timestamp"]).or_else(|| stamp(&row["created_at"])) else {
         return vec![];
     };
     let stem = source
@@ -274,10 +372,21 @@ fn normalise(row: &Value, source: &Source, ctx: &mut Context) -> Vec<Event> {
             format!(":{}", source.profile)
         }
     );
-    let id = fallback(string(&row["uuid"]), &digest(&row.to_string())).to_owned();
+    let id = fallback(
+        string(&row["uuid"]),
+        fallback(
+            &row["step_index"]
+                .as_u64()
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
+            &digest(&row.to_string()),
+        ),
+    )
+    .to_owned();
     let mut found: Vec<(String, &str, String)> = vec![];
     // File paths of tool calls, by the key of the record that names them.
     let mut paths: HashMap<String, String> = HashMap::new();
+    let mut row_tokens: Option<u64> = None;
     // A Claude subagent's transcript carries its parent's session ID, so the
     // child is told apart by its agent ID and keeps the parent as a link.
     let mut parent = None;
@@ -328,6 +437,22 @@ fn normalise(row: &Value, source: &Source, ctx: &mut Context) -> Vec<Event> {
             ));
         }
         "claude" => {
+            if row["type"] == "assistant" {
+                let msg_id = string(&row["message"]["id"]);
+                let usage = &row["message"]["usage"];
+                if usage.is_object() && (msg_id.is_empty() || msg_id != ctx.last_usage_msg) {
+                    let total = usage["input_tokens"].as_u64().unwrap_or(0)
+                        + usage["output_tokens"].as_u64().unwrap_or(0)
+                        + usage["cache_creation_input_tokens"].as_u64().unwrap_or(0)
+                        + usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                    if total > 0 {
+                        row_tokens = Some(total);
+                        if !msg_id.is_empty() {
+                            ctx.last_usage_msg = msg_id.to_owned();
+                        }
+                    }
+                }
+            }
             let content = &row["message"]["content"];
             let blocks = content.as_array().map(Vec::as_slice).unwrap_or(&[]);
             let texts: Vec<&str> = if let Some(s) = content.as_str() {
@@ -390,6 +515,14 @@ fn normalise(row: &Value, source: &Source, ctx: &mut Context) -> Vec<Event> {
                     found.push((id, "prompt", s.to_owned()));
                 }
             }
+            ("event_msg", "token_count") => {
+                if let Some(total) = payload["info"]["last_token_usage"]["total_tokens"]
+                    .as_u64()
+                    .filter(|&n| n > 0)
+                {
+                    row_tokens = Some(total);
+                }
+            }
             ("event_msg", kind @ ("task_complete" | "task_started" | "turn_aborted")) => found
                 .push((
                     id,
@@ -409,13 +542,70 @@ fn normalise(row: &Value, source: &Source, ctx: &mut Context) -> Vec<Event> {
             }
             _ => {}
         },
+        "agy" => {
+            // Antigravity CLI transcript: ~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl
+            if let Some(conv) = source
+                .path
+                .ancestors()
+                .nth(3)
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+            {
+                session = conv.to_owned();
+            }
+            if project == "?" {
+                project = "antigravity".to_owned();
+            }
+            match string(&row["type"]) {
+                "USER_INPUT" => {
+                    let text = string(&row["content"]);
+                    if !text.is_empty() {
+                        found.push((format!("prompt:{id}"), "prompt", text.to_owned()));
+                    }
+                }
+                "PLANNER_RESPONSE" => {
+                    if row["status"] == "ERROR" {
+                        found.push((format!("{id}:error"), "failure", "Planner error".into()));
+                    }
+                    if let Some(calls) = row["tool_calls"].as_array() {
+                        for (i, tc) in calls.iter().enumerate() {
+                            let name = fallback(string(&tc["name"]), "tool");
+                            let args = &tc["arguments"];
+                            let key = format!("{id}:{i}");
+                            if let Some(path) = ["Path", "file_path", "path"]
+                                .iter()
+                                .find_map(|k| args[*k].as_str())
+                                .and_then(clean_path)
+                            {
+                                // Infer project from workspace paths when present.
+                                if let Some(rest) = path.split_once("/workspace/") {
+                                    if let Some(proj) =
+                                        rest.1.split('/').next().filter(|s| !s.is_empty())
+                                    {
+                                        ctx.project = format!("/workspace/{proj}");
+                                        project = ctx.project.clone();
+                                    }
+                                }
+                                paths.insert(key.clone(), path);
+                            }
+                            found.push((key, "tool", format!("{name} {}", tool_detail(args))));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         _ => {}
     }
+    let model = (!ctx.model.is_empty()).then(|| ctx.model.clone());
     found
         .into_iter()
-        .map(|(key, kind, text)| Event {
+        .enumerate()
+        .map(|(idx, (key, kind, text))| Event {
             path: paths.remove(&key),
             parent: parent.clone(),
+            model: model.clone(),
+            tokens: if idx == 0 { row_tokens } else { None },
             key: format!("{}:{}:{}:{}", source.family, source.profile, session, key),
             at: at.clone(),
             agent: clean(&agent),
@@ -472,6 +662,11 @@ impl Collector {
         let mut roots = vec![
             ("claude", String::new(), self.home.join(".claude/projects")),
             ("codex", String::new(), self.home.join(".codex/sessions")),
+            (
+                "agy",
+                String::new(),
+                self.home.join(".gemini/antigravity-cli/brain"),
+            ),
         ];
         for (family, root) in &self.environment_roots {
             roots.push((
@@ -537,6 +732,14 @@ impl Collector {
                                     .parent()
                                     .and_then(|p| p.file_name())
                                     .is_some_and(|p| p == "subagents")))
+                } else if family == "agy" {
+                    name == "transcript.jsonl"
+                        && entry.depth() == 4
+                        && entry
+                            .path()
+                            .parent()
+                            .and_then(|p| p.file_name())
+                            .is_some_and(|p| p == "logs")
                 } else {
                     name.ends_with(".jsonl")
                 };
@@ -575,17 +778,55 @@ impl Collector {
         }
         let mut budget = 8 * READ_LIMIT;
         let count = self.files.len();
-        for _ in 0..count {
+        if count == 0 {
+            return;
+        }
+        // Phase 1: always service the hottest (most recently modified) files first
+        // so active sessions are never starved behind hundreds of older transcripts.
+        let hot = count.min(64);
+        for i in 0..hot {
             if budget < READ_LIMIT {
                 break;
             }
-            let source = self.files[self.cursor % count].clone();
-            self.cursor = (self.cursor + 1) % count;
+            let source = self.files[i].clone();
             match self.read_source(&source) {
-                Ok(used) => budget -= used,
+                Ok(used) => budget = budget.saturating_sub(used),
                 Err(_) => {
-                    budget -= READ_LIMIT;
+                    budget = budget.saturating_sub(READ_LIMIT);
                     self.errors += 1;
+                }
+            }
+        }
+        // Phase 2: backfill older files round-robin with any remaining budget.
+        let cold = count - hot;
+        if cold > 0 {
+            // Once the event cap is full, skip ancient files whose mtime predates
+            // the oldest retained event (their records would be evicted immediately).
+            let oldest_kept = if self.events.len() >= EVENT_LIMIT {
+                self.events
+                    .values()
+                    .filter_map(|e| DateTime::parse_from_rfc3339(&e.at).ok())
+                    .map(SystemTime::from)
+                    .min()
+            } else {
+                None
+            };
+            for _ in 0..cold {
+                if budget < READ_LIMIT {
+                    break;
+                }
+                let idx = hot + (self.cursor % cold);
+                self.cursor = (self.cursor + 1) % cold;
+                let source = self.files[idx].clone();
+                if oldest_kept.is_some_and(|cut| source.modified < cut) {
+                    continue;
+                }
+                match self.read_source(&source) {
+                    Ok(used) => budget = budget.saturating_sub(used),
+                    Err(_) => {
+                        budget = budget.saturating_sub(READ_LIMIT);
+                        self.errors += 1;
+                    }
                 }
             }
         }
@@ -861,6 +1102,13 @@ pub fn demo_events() -> Vec<Event> {
         let mut back =
             chrono::Duration::minutes(*idle_minutes) + chrono::Duration::seconds(3 + 9 * s as i64);
         let mut push = |kind: &str, text: String, back: &mut chrono::Duration| {
+            let model = if agent.starts_with("claude") {
+                Some("opus-4-5".into())
+            } else if agent.starts_with("codex") {
+                Some("gpt-5.3-codex".into())
+            } else {
+                None
+            };
             events.push(Event {
                 key: format!("demo:{s}:{}", back.num_seconds()),
                 at: (now - *back).to_rfc3339_opts(SecondsFormat::Millis, true),
@@ -873,6 +1121,9 @@ pub fn demo_events() -> Vec<Event> {
                     .iter()
                     .find_map(|tool| text.strip_prefix(tool))
                     .map(|file| format!("{project}/{file}")),
+                model,
+                tokens: (kind == "tool")
+                    .then_some(1_800 + ((s * 733 + events.len() * 419) % 4_500) as u64),
                 text,
                 source: "synthetic demo".into(),
             });
@@ -1225,5 +1476,105 @@ mod tests {
             "update_plan "
         );
         assert_eq!(call(serde_json::json!({})), "tool ");
+    }
+
+    #[test]
+    fn semantic_summaries_model_tokens_and_agy_transcripts_parse_cleanly() {
+        assert_eq!(
+            compact_action("Bash cd ~/workspace/keybase-port/work && cargo test --locked"),
+            "Bash cargo test --locked"
+        );
+        assert_eq!(compact_action("Bash cd /tmp; ls -la"), "Bash ls -la");
+        assert_eq!(
+            compact_action("Read /tmp/cd/file.rs"),
+            "Read /tmp/cd/file.rs"
+        );
+        assert_eq!(
+            tool_detail(&serde_json::json!({"to": "worker-1", "summary": "review PR #42"})),
+            "→ worker-1: review PR #42"
+        );
+        assert_eq!(short_model("claude-opus-4-5-20251101"), "opus-4-5");
+        assert_eq!(format_tokens(42_500), "42k tok");
+        assert_eq!(format_tokens(1_500_000), "1.5M tok");
+
+        // Claude model + usage deduplicated across repeated chunks of one message ID.
+        let f = Fixture::new();
+        let m1 = serde_json::json!({
+            "timestamp": "2026-11-24T10:00:00Z", "type": "assistant", "uuid": "u1",
+            "sessionId": "s1", "cwd": "/work/proj",
+            "message": {
+                "id": "msg_1", "model": "claude-opus-5-5",
+                "usage": {"input_tokens": 100, "output_tokens": 200, "cache_read_input_tokens": 1000},
+                "content": [
+                    {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "/work/proj/a.rs"}},
+                    {"type": "tool_use", "id": "t2", "name": "Edit", "input": {"file_path": "/work/proj/a.rs"}}
+                ]
+            }
+        });
+        let m1_dup = serde_json::json!({
+            "timestamp": "2026-11-24T10:00:01Z", "type": "assistant", "uuid": "u2",
+            "sessionId": "s1", "cwd": "/work/proj",
+            "message": {
+                "id": "msg_1", "model": "claude-opus-5-5",
+                "usage": {"input_tokens": 100, "output_tokens": 200, "cache_read_input_tokens": 1000},
+                "content": [
+                    {"type": "tool_use", "id": "t3", "name": "Bash", "input": {"command": "cargo test"}}
+                ]
+            }
+        });
+        f.file(".claude/projects/p/s1.jsonl", &format!("{m1}\n{m1_dup}\n"));
+        // Antigravity CLI transcript.
+        let agy_u = serde_json::json!({
+            "step_index": 0, "type": "USER_INPUT", "created_at": "2026-11-24T10:01:00Z",
+            "content": "improve telemetry"
+        });
+        let agy_p = serde_json::json!({
+            "step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+            "created_at": "2026-11-24T10:01:05Z",
+            "tool_calls": [{"name": "read_file", "arguments": {"Path": "/home/devuser/workspace/systemscape/src/main.rs"}}]
+        });
+        f.file(
+            ".gemini/antigravity-cli/brain/conv-123/.system_generated/logs/transcript.jsonl",
+            &format!("{agy_u}\n{agy_p}\n"),
+        );
+        let mut c = f.collector();
+        c.poll();
+        let rows = c.rows();
+        let claude_rows: Vec<_> = rows.iter().filter(|r| r.agent == "claude").collect();
+        assert_eq!(claude_rows.len(), 3);
+        assert!(claude_rows
+            .iter()
+            .all(|r| r.model.as_deref() == Some("opus-5-5")));
+        let tok_sum: u64 = claude_rows.iter().filter_map(|r| r.tokens).sum();
+        assert_eq!(tok_sum, 1300, "usage for msg_1 is counted once");
+        let agy_rows: Vec<_> = rows.iter().filter(|r| r.agent == "agy").collect();
+        assert_eq!(agy_rows.len(), 2);
+        assert!(agy_rows
+            .iter()
+            .any(|r| r.session == "conv-123" && r.project == "/workspace/systemscape"));
+    }
+
+    #[test]
+    fn hot_files_are_polled_every_round_without_starving_behind_cold_files() {
+        let f = Fixture::new();
+        // Create 80 older files plus 1 fresh live file that receives appends.
+        let pad = serde_json::json!({"ignored": "x".repeat(400)}).to_string() + "\n";
+        let big = pad.repeat(400); // ~160 KB each
+        for i in 0..80 {
+            f.file(&format!(".claude/projects/p/old-{i:03}.jsonl"), &big);
+        }
+        let live = f.file(".claude/projects/p/live.jsonl", &prompt("p1"));
+        let mut c = f.collector();
+        c.poll();
+        assert!(c.rows().iter().any(|r| r.text == "hello"));
+        // Append a second prompt to the live file while cold backfill is still mid-way.
+        let p2 = "{\"timestamp\":\"2026-09-12T12:05:00Z\",\"type\":\"user\",\"uuid\":\"p2\",\"sessionId\":\"s\",\"message\":{\"content\":\"fresh-update\"}}\n";
+        let mut file = fs::OpenOptions::new().append(true).open(&live).unwrap();
+        file.write_all(p2.as_bytes()).unwrap();
+        c.poll();
+        assert!(
+            c.rows().iter().any(|r| r.text == "fresh-update"),
+            "hot live file must be read on the very next poll"
+        );
     }
 }

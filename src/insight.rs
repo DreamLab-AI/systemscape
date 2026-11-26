@@ -215,6 +215,10 @@ pub(crate) struct SessionDay {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) parent: Option<String>,
     pub(crate) project: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) tokens: Option<u64>,
     pub(crate) counts: Counts,
     pub(crate) first: String,
     pub(crate) last: String,
@@ -262,6 +266,8 @@ pub(crate) fn digest(events: &[Event], day: &str) -> Digest {
         let mut counts = Counts::default();
         records.iter().for_each(|e| counts.add(e));
         let newest = records[records.len() - 1];
+        let model = records.iter().rev().find_map(|e| e.model.clone());
+        let total_tokens: u64 = records.iter().filter_map(|e| e.tokens).sum();
         by_project
             .entry(newest.project.as_str())
             .or_default()
@@ -270,6 +276,8 @@ pub(crate) fn digest(events: &[Event], day: &str) -> Digest {
                 session: session.to_owned(),
                 parent: newest.parent.clone(),
                 project: newest.project.clone(),
+                model,
+                tokens: (total_tokens > 0).then_some(total_tokens),
                 counts,
                 first: records[0].at.clone(),
                 last: newest.at.clone(),
@@ -540,6 +548,7 @@ pub(crate) mod tests {
             source: "test".into(),
             parent: None,
             path: None,
+            ..Event::default()
         }
     }
 

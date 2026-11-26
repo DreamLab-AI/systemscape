@@ -106,6 +106,7 @@ mod tests {
                 source: "fixture".into(),
                 parent: None,
                 path: None,
+                ..Event::default()
             })
             .collect();
         // The subagent of the fourth most recent session is the least recent.

@@ -7,12 +7,14 @@
 //! always left and NOW is always right.
 use crate::activity::{clip_scene, project};
 use crate::hosts::{self, Federation, Link, Remote, Report};
-use crate::pixels::{mix, PixelCanvas, Rgb};
+use crate::pixels::{mix, PixelCanvas, Rgb, Theme};
 use crate::sensors::{self, GpuApp, Reading};
 use crate::{
     ColChar, Colour, DisplayMode, Face, Mesh3D, Modifier, Transform3D, Vec2D, Vec3D, Viewport,
 };
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+};
 use gemini_engine::core::CanDraw;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -65,10 +67,96 @@ const SLOT_SECS: f64 = 150.0; // one history slot per 150s
 const HISTORY: usize = 48; // 48 × 150s = 2h end to end
 const RELIEF: f64 = 5.0; // world height of a full-scale value
 const FOV: f64 = 48.0; // long lens: rows stay evenly spaced front to back
-const SKY_TOP: Rgb = (7, 10, 20);
-const SKY_HORIZON: Rgb = (20, 27, 44);
 const GROUND: Rgb = (17, 23, 34);
 const MUTED: Rgb = (126, 144, 164);
+const GOLD: Rgb = (240, 204, 82);
+
+/// Time span shown by the telemetry ridges.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Window {
+    #[default]
+    Live2h,
+    Hours6,
+    Hours24,
+    Days7,
+}
+
+impl Window {
+    fn next(self) -> Self {
+        match self {
+            Self::Live2h => Self::Hours6,
+            Self::Hours6 => Self::Hours24,
+            Self::Hours24 => Self::Days7,
+            Self::Days7 => Self::Live2h,
+        }
+    }
+
+    fn slot_secs(self) -> f64 {
+        match self {
+            Self::Live2h => SLOT_SECS,
+            Self::Hours6 => 6.0 * 3600.0 / HISTORY as f64,
+            Self::Hours24 => 24.0 * 3600.0 / HISTORY as f64,
+            Self::Days7 => 7.0 * 86_400.0 / HISTORY as f64,
+        }
+    }
+
+    fn ticks(self) -> [(usize, &'static str); 5] {
+        match self {
+            Self::Live2h => [
+                (48, "-2h"),
+                (36, "-90m"),
+                (24, "-1h"),
+                (12, "-30m"),
+                (0, "now"),
+            ],
+            Self::Hours6 => [
+                (48, "-6h"),
+                (36, "-4.5h"),
+                (24, "-3h"),
+                (12, "-90m"),
+                (0, "now"),
+            ],
+            Self::Hours24 => [
+                (48, "-24h"),
+                (36, "-18h"),
+                (24, "-12h"),
+                (12, "-6h"),
+                (0, "now"),
+            ],
+            Self::Days7 => [
+                (48, "-7d"),
+                (36, "-5d"),
+                (24, "-3.5d"),
+                (12, "-2d"),
+                (0, "now"),
+            ],
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Live2h => "2h",
+            Self::Hours6 => "6h",
+            Self::Hours24 => "24h",
+            Self::Days7 => "7d",
+        }
+    }
+}
+
+/// Interactive view state for telemetry inspection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ViewOpts {
+    /// Scale each channel to its own observed [min..max] range.
+    auto_range: bool,
+    /// Highlight one ridge (by visible index) and dim the rest.
+    focus_ridge: Option<usize>,
+    /// Vertical time-slice crosshair, counted in slots back from NOW (0 = live).
+    scrub: Option<usize>,
+    /// Time span shown (2h live, or 6h/24h/7d aggregated from telemetry.jsonl).
+    window: Window,
+    /// Visual colour palette (`C` key).
+    theme: Theme,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -243,10 +331,64 @@ impl Channel {
             }
         };
         match self.gpu.map(|i| i % 3) {
-            Some(1) => mix(base, (255, 255, 255), 0.25),
-            Some(2) => mix(base, (0, 0, 0), 0.2),
+            // Shift hue slightly per card (not only luminance) so multi-GPU
+            // ridges stay distinct even when stacked closely.
+            Some(1) => mix(base, (255, 240, 195), 0.30),
+            Some(2) => mix(base, (70, 95, 225), 0.28),
             _ => base,
         }
+    }
+
+    /// Observed finite (min, max) across history and open slot.
+    fn observed_range(&self) -> Option<(f64, f64)> {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for &v in self
+            .history
+            .iter()
+            .chain((!self.slot_peak.is_nan()).then_some(&self.slot_peak))
+            .chain(self.now.as_ref())
+        {
+            if v.is_finite() {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        (lo <= hi).then_some((lo, hi))
+    }
+
+    /// Observed peak value across the 2h window.
+    fn peak(&self) -> Option<f64> {
+        self.observed_range().map(|(_, hi)| hi)
+    }
+
+    /// Value at `back` slots from NOW (0 = live slot, 1 = newest closed slot, ...).
+    fn value_at(&self, back: usize) -> Option<f64> {
+        if back == 0 {
+            self.now
+                .or_else(|| (!self.slot_peak.is_nan()).then_some(self.slot_peak))
+        } else {
+            let len = self.history.len();
+            len.checked_sub(back)
+                .and_then(|i| self.history.get(i).copied())
+                .filter(|v| v.is_finite())
+        }
+    }
+
+    /// Normalise against the channel's own observed range when `auto` is enabled,
+    /// keeping a modest floor span so flat noise does not explode.
+    fn norm_with(&self, v: f64, auto: bool) -> f64 {
+        if !auto {
+            return self.norm(v);
+        }
+        let n = self.norm(v);
+        let Some((lo, hi)) = self.observed_range() else {
+            return n;
+        };
+        let n_lo = self.norm(lo);
+        let n_hi = self.norm(hi);
+        let span = (n_hi - n_lo).max(0.12);
+        ((n - n_lo) / span).clamp(0.05, 1.0)
     }
 
     /// Map a raw value to 0..1. Throughput is logarithmic so everyday traffic
@@ -830,30 +972,37 @@ pub(crate) fn quad(mesh: &mut Mesh3D, x0: f64, x1: f64, y: f64, z0: f64, z1: f64
     ));
 }
 
-/// A slab with its own colour per face, so tops catch the light and sides
-/// fall into shade. `None` skips a side that a taller neighbour hides; the
-/// back face is never built because the camera stays in front. Vertex and
-/// face ordering mirror `Mesh3D::default_cube()`.
-fn slab(
+/// One sculpted trapezoidal segment of a continuous ridge ribbon from
+/// `(x_left, h_left)` to `(x_right, h_right)`, with optional end-caps and
+/// a bright crest rim along the top front edge.
+#[allow(clippy::too_many_arguments)]
+fn ribbon_segment(
     mesh: &mut Mesh3D,
-    centre: (f64, f64),
-    half: (f64, f64),
-    height: f64,
+    x_left: f64,
+    x_right: f64,
+    z_back: f64,
+    z_front: f64,
+    h_left: f64,
+    h_right: f64,
     faces: [Option<Rgb>; 4],
+    crest: Option<Rgb>,
 ) {
     let b = mesh.vertices.len();
-    for x in [centre.0 + half.0, centre.0 - half.0] {
-        for y in [height, 0.0] {
-            for z in [centre.1 - half.1, centre.1 + half.1] {
-                mesh.vertices.push(Vec3D::new(x, y, z));
-            }
-        }
-    }
+    mesh.vertices.extend([
+        Vec3D::new(x_left, h_left, z_back),    // 0
+        Vec3D::new(x_left, h_left, z_front),   // 1
+        Vec3D::new(x_left, 0.0, z_back),       // 2
+        Vec3D::new(x_left, 0.0, z_front),      // 3
+        Vec3D::new(x_right, h_right, z_back),  // 4
+        Vec3D::new(x_right, h_right, z_front), // 5
+        Vec3D::new(x_right, 0.0, z_back),      // 6
+        Vec3D::new(x_right, 0.0, z_front),     // 7
+    ]);
     for (indices, c) in [
-        [2usize, 3, 1, 0], // +x, the older side
-        [4, 5, 7, 6],      // -x, the newer side
-        [1, 3, 7, 5],      // +z, facing the camera
-        [0, 1, 5, 4],      // top
+        [2usize, 3, 1, 0], // +x, older side cap
+        [4, 5, 7, 6],      // -x, newer side cap
+        [1, 3, 7, 5],      // +z, front face facing camera
+        [0, 1, 5, 4],      // sculpted sloped top ribbon
     ]
     .iter()
     .zip(faces)
@@ -865,38 +1014,70 @@ fn slab(
             ));
         }
     }
+    if let Some(rim) = crest {
+        let drop = 0.16;
+        let rb = mesh.vertices.len();
+        let zf = z_front + 0.015;
+        mesh.vertices.extend([
+            Vec3D::new(x_left, h_left, zf),
+            Vec3D::new(x_left, (h_left - drop).max(0.0), zf),
+            Vec3D::new(x_right, (h_right - drop).max(0.0), zf),
+            Vec3D::new(x_right, h_right, zf),
+        ]);
+        mesh.faces.push(Face::new(
+            vec![rb, rb + 1, rb + 2, rb + 3],
+            ColChar::SOLID.with_mod(Modifier::Colour(colour(rim))),
+        ));
+    }
 }
 
-/// Ground tiles and ridges as two meshes. The ground is drawn first so the
-/// engine's per-face depth sort never puts a floor tile over a ridge.
+/// Ground tiles and continuous sculpted ridges as two meshes. The ground is
+/// drawn first so the engine's per-face depth sort never puts a floor tile
+/// over a ridge.
 fn build_scene(
     channels: &[&Channel],
     depths: &[f64],
     scroll: f64,
     eye: Vec3D,
     reach: f64,
+    opts: &ViewOpts,
+    pulse: bool,
 ) -> (Mesh3D, Mesh3D) {
+    let (_, sky_horizon, _) = opts.theme.sky();
+    let ground_base = mix(opts.theme.panel(), GROUND, 0.6);
     // Haze deepens behind the point the camera is aimed at.
     let fog = |c: Rgb, at: Vec3D| {
         mix(
             c,
-            SKY_HORIZON,
+            sky_horizon,
             ((at - eye).length() - reach * 0.9) / (reach * 0.5) * 0.55,
         )
     };
     let mut ground = Mesh3D::new(Vec::new(), Vec::new());
     let mut ridges = Mesh3D::new(Vec::new(), Vec::new());
     for (row, (channel, &z)) in channels.iter().zip(depths).enumerate() {
-        let hue = channel.hue();
-        // Each track runs to the midpoint with its neighbours, so ridges meet
-        // and no dark gap shimmers between them as the camera moves.
+        let dimmed = opts.focus_ridge.is_some_and(|f| f != row);
+        let focused = opts.focus_ridge == Some(row);
+        let themed = opts.theme.tint(channel.hue());
+        let hue = if dimmed {
+            mix(themed, sky_horizon, 0.68)
+        } else if focused {
+            mix(themed, (255, 255, 255), 0.14)
+        } else {
+            themed
+        };
+        let anomalous = channel.anomalous();
+        // Leave a slim dark trough between ridges so flat plateaus (e.g. VRAM1/2
+        // or multi-GPU temps) read as distinct tracks rather than one solid wall.
         let front = row
             .checked_sub(1)
             .map_or(z + 1.0, |i| (z + depths[i]) / 2.0);
         let back = depths.get(row + 1).map_or(z - 1.0, |next| (z + next) / 2.0);
-        let (mid, half_depth) = ((front + back) / 2.0, (front - back) / 2.0);
-        // Floor: one strip per half hour in the ridge's hue, split by tick
-        // tiles and ended by the NOW tile. Slot positions run 0 (oldest) to HISTORY.
+        let (mid, full_half_depth) = ((front + back) / 2.0, (front - back) / 2.0);
+        let slab_half_depth = full_half_depth * 0.87;
+        let (z_back, z_front) = (mid - slab_half_depth, mid + slab_half_depth);
+        // Floor: one strip per half hour in the ridge's hue, split by luminous
+        // tick curtains and ended by the NOW tile.
         let mut floor = |from: f64, to: f64, tile: Rgb| {
             let (x0, x1) = (slot_x(to), slot_x(from));
             let at = Vec3D::new((x0 + x1) / 2.0, 0.0, z);
@@ -904,54 +1085,138 @@ fn build_scene(
         };
         for slot in (0..HISTORY).step_by(12) {
             let slot = slot as f64;
-            floor(slot - 0.5, slot + 0.5, mix(GROUND, MUTED, 0.18));
-            floor(slot + 0.5, slot + 11.5, mix(GROUND, hue, 0.10));
+            floor(
+                slot - 0.5,
+                slot + 0.5,
+                mix(ground_base, (110, 152, 204), 0.24),
+            );
+            floor(slot + 0.5, slot + 11.5, mix(ground_base, hue, 0.11));
         }
         floor(
             HISTORY as f64 - 0.5,
             HISTORY as f64 + 0.5,
-            mix(GROUND, (255, 244, 185), 0.30),
+            mix(ground_base, (255, 244, 185), 0.34),
         );
+        if let Some(scrub_back) = opts.scrub {
+            let sp = HISTORY as f64 - scrub_back as f64 - scroll;
+            if sp >= -0.5 && sp <= HISTORY as f64 + 0.5 {
+                floor(sp - 0.5, sp + 0.5, mix(ground_base, GOLD, 0.55));
+            }
+        }
 
         let samples = channel.history.len();
         let live = (!channel.slot_peak.is_nan()).then_some(channel.slot_peak);
         let values: Vec<f64> = channel.history.iter().copied().chain(live).collect();
-        let heights: Vec<f64> = values
+        let points: Vec<Option<(f64, f64, f64, usize)>> = values
             .iter()
-            .map(|v| {
-                if v.is_nan() {
-                    0.0
+            .enumerate()
+            .map(|(k, &v)| {
+                let x = slot_x((HISTORY + k) as f64 - samples as f64 - scroll);
+                if v.is_nan() || x > slot_x(-0.5) {
+                    None
                 } else {
-                    0.12 + channel.norm(*v) * RELIEF
+                    let n = channel.norm_with(v, opts.auto_range);
+                    let h = 0.14 + n * RELIEF;
+                    Some((x, h, n, samples.saturating_sub(k)))
                 }
             })
             .collect();
-        for (k, &height) in heights.iter().enumerate() {
-            let x = slot_x((HISTORY + k) as f64 - samples as f64 - scroll);
-            // Skip gaps, and the oldest slot once it slides off the floor.
-            if values[k].is_nan() || x > slot_x(-0.5) {
+
+        let style_seg =
+            |x_mid: f64, h_mid: f64, n_mid: f64, slope: f64, back_now: usize, is_live: bool| {
+                let scrubbed = opts.scrub == Some(back_now);
+                let mut lit = mix((12, 15, 24), hue, 0.38 + 0.62 * n_mid);
+                let mut glow =
+                    (0.14 + 0.30 * n_mid + slope * 0.14 + if is_live { 0.24 } else { 0.0 })
+                        .clamp(0.05, 0.72);
+                if anomalous && back_now <= 1 {
+                    lit = mix(lit, (255, 92, 68), if pulse { 0.72 } else { 0.32 });
+                    glow = 0.50;
+                }
+                if scrubbed {
+                    lit = mix(lit, GOLD, 0.68);
+                    glow = 0.58;
+                }
+                let at = Vec3D::new(x_mid, h_mid, z);
+                let shade = |f: f64| fog(mix((6, 8, 14), lit, f), at);
+                let top = fog(mix(lit, (255, 255, 255), glow), at);
+                let crest_c = if dimmed {
+                    None
+                } else {
+                    Some(fog(
+                        mix(lit, (255, 255, 255), (0.42 + 0.32 * n_mid).min(0.82)),
+                        at,
+                    ))
+                };
+                (shade(0.46), shade(0.64), top, crest_c)
+            };
+
+        for k in 0..points.len() {
+            let Some((x, h, n, back_now)) = points[k] else {
                 continue;
+            };
+            let prev_ok = k > 0 && points[k - 1].is_some();
+            let next_pt = points.get(k + 1).and_then(|p| *p);
+            let is_live = k == samples;
+            // Left start cap of a contiguous run.
+            if !prev_ok {
+                let x_l = (x + 0.5).min(slot_x(-0.5));
+                if x_l > x + 1e-4 {
+                    let (side, front_c, top, crest_c) =
+                        style_seg((x_l + x) * 0.5, h, n, 0.0, back_now, is_live);
+                    ribbon_segment(
+                        &mut ridges,
+                        x_l,
+                        x,
+                        z_back,
+                        z_front,
+                        h,
+                        h,
+                        [Some(side), None, Some(front_c), Some(top)],
+                        crest_c,
+                    );
+                }
             }
-            let n = channel.norm(values[k]);
-            let lit = mix((12, 15, 24), hue, 0.38 + 0.62 * n);
-            let glow = 0.12 + 0.30 * n + if k == samples { 0.25 } else { 0.0 };
-            let at = Vec3D::new(x, height, z);
-            let shade = |f: f64| fog(mix((6, 8, 14), lit, f), at);
-            // A side only shows where the neighbouring slot is lower or absent.
-            let exposed = |neighbour: Option<&f64>| neighbour.is_none_or(|h| *h < height);
-            let older = k.checked_sub(1).and_then(|i| heights.get(i));
-            slab(
-                &mut ridges,
-                (x, mid),
-                (0.5, half_depth),
-                height,
-                [
-                    exposed(older).then(|| shade(0.46)),
-                    exposed(heights.get(k + 1)).then(|| shade(0.46)),
-                    Some(shade(0.62)),
-                    Some(fog(mix(lit, (255, 255, 255), glow), at)),
-                ],
-            );
+            // Continuous sloped ribbon to the next valid slot (preserves exact peaks).
+            if let Some((x2, h2, n2, back2)) = next_pt {
+                let slope = ((h2 - h) / 2.0).clamp(-1.0, 1.0);
+                let (side_c, front_c, top, crest_c) = style_seg(
+                    (x + x2) * 0.5,
+                    (h + h2) * 0.5,
+                    (n + n2) * 0.5,
+                    slope,
+                    back_now.min(back2),
+                    k + 1 == samples,
+                );
+                let _ = side_c;
+                ribbon_segment(
+                    &mut ridges,
+                    x,
+                    x2,
+                    z_back,
+                    z_front,
+                    h,
+                    h2,
+                    [None, None, Some(front_c), Some(top)],
+                    crest_c,
+                );
+            } else {
+                // Right end cap of a contiguous run (or the live NOW edge).
+                let x_r = x - 0.5;
+                let (side, front_c, top, crest_c) =
+                    style_seg((x + x_r) * 0.5, h, n, 0.0, back_now, is_live);
+                ribbon_segment(
+                    &mut ridges,
+                    x,
+                    x_r,
+                    z_back,
+                    z_front,
+                    h,
+                    h,
+                    [None, Some(side), Some(front_c), Some(top)],
+                    crest_c,
+                );
+            }
         }
     }
     (ground, ridges)
@@ -1115,6 +1380,7 @@ fn render(
 /// The view, with this machine's activity marks on the time axis when given.
 /// It is drawn at `dims`; `layout` is the whole pane, which alone decides
 /// between 3D and flat, so an alert banner taking a row never flips it.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn render_marked(
     channels: &[Channel],
@@ -1127,6 +1393,35 @@ fn render_marked(
     bar: Option<&HostBar>,
     marks: Option<&crate::activity::marks::TimeMarks>,
 ) -> Vec<String> {
+    render_with_opts(
+        channels,
+        snapshot,
+        camera,
+        scroll,
+        dims,
+        layout,
+        flat,
+        bar,
+        marks,
+        &ViewOpts::default(),
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_with_opts(
+    channels: &[Channel],
+    snapshot: &Snapshot,
+    camera: &Camera,
+    scroll: f64,
+    dims: (usize, usize),
+    layout: (usize, usize),
+    flat: bool,
+    bar: Option<&HostBar>,
+    marks: Option<&crate::activity::marks::TimeMarks>,
+    opts: &ViewOpts,
+    mut ridge_rows_out: Option<&mut Vec<(usize, i64)>>,
+) -> Vec<String> {
     let (visible, hidden) = drawable(channels);
     let notes = status_notes(snapshot, hidden);
     // The 3D view needs one free text row per ridge label, plus header,
@@ -1134,7 +1429,8 @@ fn render_marked(
     if flat || layout.0 < 80 || layout.1 < 20 || visible.len() + 3 > layout.1 {
         return render_flat(&visible, dims, bar, &snapshot.gpu_apps, &notes, marks);
     }
-    let mut canvas = PixelCanvas::new(dims.0, dims.1, SKY_TOP, SKY_HORIZON);
+    let (zenith, horizon, fg_fade) = opts.theme.sky();
+    let mut canvas = PixelCanvas::new_atmospheric(dims.0, dims.1, zenith, horizon, fg_fade, 0.44);
     let (width, height) = canvas.sample_dims();
     let depths = row_depths(&visible);
     let t = camera.t;
@@ -1165,7 +1461,16 @@ fn render_marked(
     );
     viewport.display_mode = DisplayMode::Solid;
     viewport.character_width_multiplier = 1.0; // samples are square
-    let (ground, ridges) = build_scene(&visible, &depths, scroll, eye, (eye - target).length());
+    let pulse = pulse_on();
+    let (ground, ridges) = build_scene(
+        &visible,
+        &depths,
+        scroll,
+        eye,
+        (eye - target).length(),
+        opts,
+        pulse,
+    );
     for mesh in [ground, ridges] {
         viewport.objects = vec![clip_scene(mesh, &viewport, (width, height))];
         viewport.draw_to(&mut canvas);
@@ -1173,15 +1478,16 @@ fn render_marked(
 
     let cell =
         |point: Vec3D| PixelCanvas::cell_of(project(&viewport, Transform3D::IDENTITY, point));
+    // Subtle wet-floor reflection beneath the front ridge edge.
+    if let Some(&front) = depths.first() {
+        let (_, front_row) = cell(Vec3D::new(0.0, 0.0, front + 1.1));
+        if front_row > 4 && (front_row as usize) + 3 < dims.1 {
+            canvas.reflect_band(front_row as usize, 3, 0.15);
+        }
+    }
     let columns = dims.0 as i64;
     if let Some(&front) = depths.first() {
-        for (from_now, text) in [
-            (48, "-2h"),
-            (36, "-90m"),
-            (24, "-1h"),
-            (12, "-30m"),
-            (0, "now"),
-        ] {
+        for (from_now, text) in opts.window.ticks() {
             let (col, row) = cell(Vec3D::new(
                 slot_x((HISTORY - from_now) as f64),
                 0.0,
@@ -1199,20 +1505,44 @@ fn render_marked(
                 tint,
             );
         }
+        // When scrubbing a time slice, label the exact offset along the axis in gold.
+        if let Some(back) = opts.scrub {
+            let pos = HISTORY as f64 - back as f64 - scroll;
+            let (col, row) = cell(Vec3D::new(slot_x(pos), 0.0, front + 1.5));
+            let label = format_scrub_offset(back, opts.window.slot_secs());
+            canvas.label(
+                (col - label.len() as i64 / 2).clamp(0, columns - label.len() as i64),
+                row.clamp(1, dims.1 as i64 - 2),
+                &label,
+                GOLD,
+            );
+        }
     }
-    if let (Some(marks), Some(&front)) = (marks, depths.first()) {
+    if let Some(back) = opts.scrub {
+        let offset = format_scrub_offset(back, opts.window.slot_secs());
+        let mark_detail = marks
+            .and_then(|m| m.slots.iter().find(|s| s.back == back))
+            .map(|s| format!(" · {} {}", s.top().glyph(), s.label(marks.unwrap().now)))
+            .unwrap_or_default();
+        canvas.label(
+            1,
+            1,
+            &format!("SCRUB {offset}{mark_detail} · ,/. move · Esc live"),
+            GOLD,
+        );
+    } else if let (Some(marks), Some(&front)) = (marks, depths.first()) {
         join::axis(&mut canvas, marks, scroll, dims, |p| {
             cell(Vec3D::new(slot_x(p), 0.0, front + 1.5))
         });
-        join::legend(&mut canvas, marks, 1, 1, dims.0 / 2);
+        join::legend(&mut canvas, marks, 1, 1, dims.0.saturating_sub(2));
     }
     // Name and live value at each ridge's NOW end, drawn over the time ruler so
-    // a ridge is never left unnamed. Ridges run front to back, which is bottom
-    // to top on screen: keep that order, one row each, between the header and
-    // the ruler, whatever the zoom or steering does to the projection.
+    // a ridge is never left unnamed. On wide panes (>=120 cols) align labels
+    // into a crisp right-side dashboard column with dotted leaders back to each
+    // ridge's NOW edge, plus 2h peak stats.
     let mut cells: Vec<(i64, i64)> = depths
         .iter()
-        .map(|&z| cell(Vec3D::new(slot_x(HISTORY as f64) - 1.4, 0.3, z)))
+        .map(|&z| cell(Vec3D::new(slot_x(HISTORY as f64) - 1.2, 0.3, z)))
         .collect();
     let mut below = dims.1 as i64 - 2;
     for cell in &mut cells {
@@ -1224,33 +1554,117 @@ fn render_marked(
         cell.1 = cell.1.max(above + 1);
         above = cell.1;
     }
-    let pulse = pulse_on();
-    for (channel, (col, row)) in visible.iter().zip(cells) {
+    if let Some(out) = ridge_rows_out.as_mut() {
+        out.clear();
+        for (i, &(_, row)) in cells.iter().enumerate() {
+            out.push((i, row));
+        }
+    }
+    let wide_dash = dims.0 >= 120;
+    let show_peaks = dims.0 >= 145 && opts.scrub.is_none();
+    let max_anchor = cells.iter().map(|(c, _)| *c).max().unwrap_or(0);
+    let dash_col = if wide_dash {
+        let want = max_anchor + 2;
+        let reserve = if show_peaks { 34 } else { 20 };
+        (want).min(columns - reserve).max(max_anchor)
+    } else {
+        0
+    };
+    for (idx, (channel, (anchor_col, row))) in visible.iter().zip(cells).enumerate() {
         let name = channel.label();
-        let value = live_text(channel);
+        let themed_hue = opts.theme.tint(channel.hue());
+        let (value, val_colour) = if let Some(back) = opts.scrub {
+            let txt = channel
+                .value_at(back)
+                .map(|v| channel.format(v))
+                .unwrap_or_else(|| "—".into());
+            (txt, GOLD)
+        } else {
+            let hue = mix(themed_hue, (255, 255, 255), 0.18);
+            (live_text(channel), mix(hue, (255, 255, 255), 0.4))
+        };
+        let focused = opts.focus_ridge == Some(idx);
+        let dimmed = opts.focus_ridge.is_some_and(|f| f != idx);
         // Names longer than six columns push their value right.
         let name_width = (sensors::columns(&name) as i64 + 1).max(7);
         let value_width = sensors::columns(&value) as i64;
-        let col = col.clamp(0, (columns - name_width - 1 - value_width).max(0));
-        let hue = mix(channel.hue(), (255, 255, 255), 0.18);
+        let col = if wide_dash {
+            dash_col.clamp(0, (columns - name_width - 1 - value_width).max(0))
+        } else {
+            anchor_col.clamp(0, (columns - name_width - 1 - value_width).max(0))
+        };
+        // Dotted leader connecting the ridge's NOW edge to the aligned dashboard column.
+        if wide_dash && col > anchor_col + 2 {
+            let dots = "·".repeat((col - anchor_col - 2).min(24) as usize);
+            canvas.label(anchor_col + 1, row, &dots, opts.theme.hairline());
+        }
+        let mut hue = mix(themed_hue, (255, 255, 255), 0.18);
+        if dimmed {
+            hue = mix(hue, horizon, 0.55);
+        }
+        if focused {
+            canvas.label((col - 1).max(0), row, "▸", GOLD);
+        }
         canvas.label(col, row, &name, alert_tint(hue, channel, pulse));
         canvas.label(
             col + name_width,
             row,
             &value,
-            mix(hue, (255, 255, 255), 0.4),
+            if dimmed {
+                mix(val_colour, horizon, 0.5)
+            } else {
+                val_colour
+            },
         );
+        let mut next_at = col + name_width + value_width + 2;
+        if show_peaks {
+            if let Some(pk) = channel.peak() {
+                let pk_txt = format!("pk {}", channel.format(pk));
+                let pk_w = sensors::columns(&pk_txt) as i64;
+                if next_at + pk_w < columns - 1 {
+                    canvas.label(next_at, row, &pk_txt, (86, 102, 122));
+                    next_at += pk_w + 2;
+                }
+            }
+        }
         if let (Kind::Vram, Some(card)) = (channel.kind, channel.gpu) {
-            let at = col + name_width + value_width + 2;
-            let room = (columns - at - 1).max(0) as usize;
+            let room = (columns - next_at - 1).max(0) as usize;
             let text = sensors::apps_text(&snapshot.gpu_apps, card, room);
-            canvas.label(at, row, &text, MUTED);
+            canvas.label(next_at, row, &text, MUTED);
         }
     }
-    canvas.label(1, 0, "SYSTEMSCAPE", (63, 235, 255));
+    canvas.fill_rows(0, 1, opts.theme.panel());
+    canvas.fill_rows(dims.1.saturating_sub(1), dims.1, opts.theme.panel());
+    let title_end = canvas.pill(
+        0,
+        0,
+        "SYSTEMSCAPE",
+        opts.theme.accent(),
+        opts.theme.pill_bg(),
+    );
+    let mut pills: Vec<String> = Vec::new();
+    if opts.window != Window::Live2h {
+        pills.push(opts.window.label().to_owned());
+    }
+    if opts.auto_range {
+        pills.push("AUTO".into());
+    }
+    if let Some(idx) = opts.focus_ridge {
+        if let Some(ch) = visible.get(idx) {
+            pills.push(ch.label());
+        }
+    }
+    if !opts.theme.name().is_empty() {
+        pills.push(opts.theme.name().to_owned());
+    }
     match bar {
         Some(bar) => {
-            bar.draw(&mut canvas, 13, 0);
+            let mut end_col = bar.draw_with_vitals(&mut canvas, title_end + 1, 0, dims.0);
+            for tag in &pills {
+                if end_col + tag.len() as i64 + 3 < columns {
+                    end_col = canvas.pill(end_col, 0, tag, GOLD, opts.theme.pill_bg()) + 1;
+                }
+            }
             // A host with nothing to draw yet says why in the middle of the scene.
             if visible.is_empty() {
                 let note = bar.trouble();
@@ -1259,27 +1673,210 @@ fn render_marked(
                 canvas.label(col.max(1), dims.1 as i64 / 2, note, MUTED);
             }
         }
-        None => canvas.label(
-            14,
-            0,
-            "2h of 150s peaks · height + glow = value · IO/NET log scale",
-            MUTED,
-        ),
+        None => {
+            let subtitle = format!(
+                "{} of 150s peaks · height + glow = value · IO/NET log scale",
+                opts.window.label()
+            );
+            canvas.label(title_end + 1, 0, &subtitle, MUTED);
+            let mut pcol = title_end + 2 + subtitle.chars().count() as i64;
+            for tag in &pills {
+                if pcol + tag.len() as i64 + 3 < columns {
+                    pcol = canvas.pill(pcol, 0, tag, GOLD, opts.theme.pill_bg()) + 1;
+                }
+            }
+        }
     }
     let extras: Vec<String> = [("PCH", snapshot.pch), ("NIC", snapshot.nic)]
         .iter()
         .filter_map(|(name, v)| v.map(|v| format!("{name} {v:.0}°  ·  ")))
         .collect();
-    canvas.label(
-        1,
-        dims.1 as i64 - 1,
-        &format!(
-            "{}{notes}{}{} · Space fly/hold · arrows steer · +/- zoom · 0 reset · f flat · {}q quit",
+    let host_hint = if bar.is_some() {
+        if dims.0 >= 155 {
+            "Tab host · v compare · "
+        } else {
+            "Tab host · "
+        }
+    } else {
+        ""
+    };
+    let footer = if dims.0 >= 155 {
+        format!(
+            "{}{notes}{}{} · Space fly · ,/. scrub · a auto · j/k ridge · w {} · C theme · m marks · ! alerts · f flat · {host_hint}q quit",
             bar.map(HostBar::trouble).unwrap_or_default(),
             extras.concat(),
             if camera.fly { "FLYING" } else { "HOLDING" },
-            if bar.is_some() { "Tab host · " } else { "" },
-        ),
+            opts.window.label(),
+        )
+    } else {
+        format!(
+            "{}{notes}{}{} · Space fly · ,/. scrub · a auto · j/k ridge · f flat · {host_hint}q quit",
+            bar.map(HostBar::trouble).unwrap_or_default(),
+            extras.concat(),
+            if camera.fly { "FLYING" } else { "HOLDING" },
+        )
+    };
+    canvas.label(1, dims.1 as i64 - 1, &footer, MUTED);
+    canvas.rows()
+}
+
+fn format_scrub_offset(back: usize, slot_secs: f64) -> String {
+    if back == 0 {
+        return "now".into();
+    }
+    let secs = (back as f64 * slot_secs).round() as u64;
+    if secs < 3600 {
+        format!("-{}m", (secs / 60).max(1))
+    } else if secs < 86_400 {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        if m == 0 {
+            format!("-{h}h")
+        } else {
+            format!("-{h}h{m:02}m")
+        }
+    } else {
+        format!("-{:.1}d", secs as f64 / 86_400.0)
+    }
+}
+
+/// Pre-fill the local channels' 2h history from `telemetry.jsonl` on start-up
+/// so restarting `systemscape --record` never begins with an empty skyline.
+fn warm_start_from_history(channels: &mut [Channel], history: &record::History, now: f64) {
+    if history.rows.is_empty() {
+        return;
+    }
+    let oldest = now - HISTORY as f64 * SLOT_SECS;
+    for slot in 0..HISTORY {
+        let slot_start = oldest + slot as f64 * SLOT_SECS;
+        let slot_mid = slot_start + SLOT_SECS * 0.5;
+        let row = history.at(slot_mid);
+        for ch in channels.iter_mut() {
+            let v = row.and_then(|r| match (ch.kind, ch.gpu) {
+                (Kind::Power, None) => r.power_w,
+                (Kind::Load, None) => r.cpu_pct,
+                (Kind::Mem, None) => r.mem_pct,
+                (Kind::GpuTemp, Some(0)) => r.gpu_temp,
+                (Kind::GpuUtil, Some(0)) => r.gpu_util,
+                _ => None,
+            });
+            if ch.history.len() == HISTORY {
+                ch.history.pop_front();
+            }
+            ch.history.push_back(v.unwrap_or(f64::NAN));
+        }
+    }
+}
+
+/// Aggregate `telemetry.jsonl` rows into 48 peak-hold slots for multi-hour/day windows.
+fn channels_for_window(history: &record::History, window: Window, now: f64) -> Vec<Channel> {
+    let mut channels = vec![
+        Channel::new(Kind::GpuTemp, Some(0)),
+        Channel::new(Kind::Power, None),
+        Channel::new(Kind::Load, None),
+        Channel::new(Kind::Mem, None),
+        Channel::new(Kind::GpuUtil, Some(0)),
+    ];
+    let slot_secs = window.slot_secs();
+    let start = now - HISTORY as f64 * slot_secs;
+    for slot in 0..HISTORY {
+        let t0 = start + slot as f64 * slot_secs;
+        let t1 = t0 + slot_secs;
+        let mut peaks: [Option<f64>; 5] = [None; 5];
+        for row in history
+            .rows
+            .iter()
+            .filter(|r| (r.t as f64) < t1 && (r.end() as f64) > t0)
+        {
+            for (dst, val) in peaks.iter_mut().zip([
+                row.gpu_temp,
+                row.power_w,
+                row.cpu_pct,
+                row.mem_pct,
+                row.gpu_util,
+            ]) {
+                if let Some(v) = val {
+                    *dst = Some(dst.map_or(v, |p| p.max(v)));
+                }
+            }
+        }
+        for (ch, peak) in channels.iter_mut().zip(peaks) {
+            ch.history.push_back(peak.unwrap_or(f64::NAN));
+            if let Some(v) = peak {
+                ch.now = Some(v);
+            }
+        }
+    }
+    channels
+}
+
+/// Stacked multi-host comparison view (`v` key when federated): shows key
+/// channels for every host simultaneously with aligned sparklines.
+fn render_compare(sources: &[Source], dims: (usize, usize), bar: &HostBar) -> Vec<String> {
+    let mut canvas = PixelCanvas::new(dims.0, dims.1, (10, 14, 22), (10, 14, 22));
+    canvas.label(1, 0, "SYSTEMSCAPE COMPARE", (63, 235, 255));
+    bar.draw_with_vitals(&mut canvas, 21, 0, dims.0);
+    let mut row = 2i64;
+    let max_row = dims.1 as i64 - 1;
+    let spark_col = 22usize;
+    let slots = dims.0.saturating_sub(spark_col + 2).min(HISTORY + 1);
+    let stride = (dims.0.saturating_sub(spark_col + 2) / (HISTORY + 1)).max(1);
+    for (hi, source) in sources.iter().enumerate() {
+        if row >= max_row {
+            break;
+        }
+        let marker = if hi == bar.selected { "▸" } else { " " };
+        let vitals = bar.vitals.get(hi).map(String::as_str).unwrap_or("");
+        canvas.label(
+            1,
+            row,
+            &format!("{marker}{} {}  {vitals}", source.link.glyph(), source.name),
+            if hi == bar.selected {
+                (235, 242, 250)
+            } else {
+                HostBar::link_colour(&source.link)
+            },
+        );
+        row += 1;
+        let (visible, _) = drawable(&source.channels);
+        let budget = ((max_row - row) as usize / (sources.len() - hi).max(1)).max(1);
+        for channel in visible.into_iter().take(budget.min(8)) {
+            if row >= max_row {
+                break;
+            }
+            let hue = channel.hue();
+            canvas.label(3, row, &channel.label(), hue);
+            canvas.label(
+                11,
+                row,
+                &live_text(channel),
+                mix(hue, (255, 255, 255), 0.35),
+            );
+            let live = (!channel.slot_peak.is_nan()).then_some(channel.slot_peak);
+            let values: Vec<f64> = channel.history.iter().copied().chain(live).collect();
+            let start = values.len().saturating_sub(slots);
+            let pad = slots - (values.len() - start);
+            for (i, v) in values[start..].iter().enumerate() {
+                if v.is_nan() {
+                    continue;
+                }
+                let n = channel.norm(*v);
+                let glyph = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'][(n * 7.0).round() as usize];
+                canvas.label(
+                    (spark_col + (pad + i) * stride) as i64,
+                    row,
+                    &glyph.to_string().repeat(stride),
+                    mix((40, 48, 62), hue, 0.35 + 0.65 * n),
+                );
+            }
+            row += 1;
+        }
+        row += 1;
+    }
+    canvas.label(
+        1,
+        max_row,
+        "v back to 3D · Tab select host · 1-9 host · f flat · q quit",
         MUTED,
     );
     canvas.rows()
@@ -1429,9 +2026,28 @@ impl Source {
     }
 }
 
-/// The host strip: every machine, its link, and which one is on screen.
+/// Compact live vitals for a host pill (`52° 405W 38G`).
+fn host_vitals(snapshot: &Snapshot) -> String {
+    let mut parts = Vec::new();
+    if let Some(t) = snapshot.cpu_temp() {
+        parts.push(format!("{t:.0}°"));
+    }
+    if let Some(w) = snapshot.power_w {
+        parts.push(format!("{w:.0}W"));
+    } else if let Some(cpu) = snapshot.cpu_pct {
+        parts.push(format!("{cpu:.0}%"));
+    }
+    let vram: f64 = snapshot.gpus.iter().filter_map(|g| g.used_gib).sum();
+    if vram >= 0.5 {
+        parts.push(format!("{vram:.0}G"));
+    }
+    parts.join(" ")
+}
+
+/// The host strip: every machine, its link, optional live vitals, and which one is on screen.
 struct HostBar<'a> {
     hosts: Vec<(&'a str, &'a Link)>,
+    vitals: Vec<String>,
     selected: usize,
 }
 
@@ -1445,8 +2061,19 @@ impl HostBar<'_> {
         }
     }
 
-    /// Draw the strip from `col` on `row`.
-    fn draw(&self, canvas: &mut PixelCanvas, mut col: i64, row: i64) {
+    /// Draw the strip from `col` on `row`, returning the column after the last host.
+    fn draw(&self, canvas: &mut PixelCanvas, col: i64, row: i64) -> i64 {
+        self.draw_with_vitals(canvas, col, row, canvas.width)
+    }
+
+    fn draw_with_vitals(
+        &self,
+        canvas: &mut PixelCanvas,
+        mut col: i64,
+        row: i64,
+        width: usize,
+    ) -> i64 {
+        let show_vitals = width >= 96;
         for (i, (name, link)) in self.hosts.iter().enumerate() {
             let selected = i == self.selected;
             let marker = if selected { "▸" } else { " " };
@@ -1459,8 +2086,34 @@ impl HostBar<'_> {
             );
             let tint = if selected { (235, 242, 250) } else { MUTED };
             canvas.label(col + 3, row, name, tint);
-            col += 5 + name.chars().count() as i64;
+            col += 4 + name.chars().count() as i64;
+            if show_vitals && **link == Link::Live {
+                if let Some(v) = self.vitals.get(i).filter(|v| !v.is_empty()) {
+                    canvas.label(col, row, v, (92, 112, 134));
+                    col += v.chars().count() as i64 + 1;
+                }
+            }
+            col += 2;
         }
+        col
+    }
+
+    /// Screen column spans `(host_index, col0, col1)` matching `draw_with_vitals` for mouse clicks.
+    fn hit_spans(&self, mut col: i64, width: usize) -> Vec<(usize, i64, i64)> {
+        let show_vitals = width >= 96;
+        let mut out = Vec::with_capacity(self.hosts.len());
+        for (i, (name, link)) in self.hosts.iter().enumerate() {
+            let start = col;
+            col += 4 + name.chars().count() as i64;
+            if show_vitals && **link == Link::Live {
+                if let Some(v) = self.vitals.get(i).filter(|v| !v.is_empty()) {
+                    col += v.chars().count() as i64 + 1;
+                }
+            }
+            out.push((i, start, col));
+            col += 2;
+        }
+        out
     }
 
     /// The selected host's trouble, if any, for the status line.
@@ -1563,6 +2216,8 @@ pub fn run(options: Options) -> std::io::Result<()> {
         local.apply(rx.recv_timeout(Duration::from_secs(3)).unwrap_or_default());
         if options.demo {
             demo_prefill(&mut local.channels);
+        } else if let record::Loaded::Read(hist) = record::load(record::default_path().as_deref()) {
+            warm_start_from_history(&mut local.channels, &hist, join::unix_now());
         }
         sources.push(local);
     }
@@ -1579,7 +2234,13 @@ pub fn run(options: Options) -> std::io::Result<()> {
     let mut sight = crate::Sight::new();
     let mut buffer = crate::FrameBuffer::default();
     let mut camera = Camera::default();
+    let mut cam_target = (0.0_f64, 0.0_f64, 1.0_f64); // (yaw, lift, dolly) for smooth spring easing
     let mut flat = false;
+    let mut compare = false;
+    let mut opts = ViewOpts::default();
+    let mut cached_history: Option<(Instant, record::History)> = None;
+    let mut ridge_rows: Vec<(usize, i64)> = Vec::new();
+    let mut host_spans: Vec<(usize, i64, i64)> = Vec::new();
     let mut slot_started = Instant::now();
     let mut last_frame = Instant::now();
     // While holding, the picture only changes with new data, input or the slow
@@ -1635,42 +2296,93 @@ pub fn run(options: Options) -> std::io::Result<()> {
         if flying {
             camera.t += last_frame.elapsed().as_secs_f64().min(0.25);
         }
+        // Damped spring easing towards target camera pose for silky steering/zoom/reset.
+        let mut settling = false;
+        let ease = |cur: &mut f64, target: f64, eps: f64| -> bool {
+            let d = target - *cur;
+            if d.abs() <= eps {
+                *cur = target;
+                false
+            } else {
+                *cur += d * 0.28;
+                true
+            }
+        };
+        settling |= ease(&mut camera.yaw, cam_target.0, 0.002);
+        settling |= ease(&mut camera.lift, cam_target.1, 0.05);
+        settling |= ease(&mut camera.dolly, cam_target.2, 0.003);
         last_frame = Instant::now();
         let dims = crate::term_dims();
         // Off screen nothing is drawn; history keeps filling from the sensor
         // thread. A new or resized pane is always drawn once, so it is never blank.
         if buffer.dims != dims
-            || visible && (flying || dirty || drawn.elapsed() >= Duration::from_millis(500))
+            || visible
+                && (flying || settling || dirty || drawn.elapsed() >= Duration::from_millis(500))
         {
-            let scroll = slot_started.elapsed().as_secs_f64() / SLOT_SECS;
+            let scroll = if opts.window == Window::Live2h {
+                slot_started.elapsed().as_secs_f64() / SLOT_SECS
+            } else {
+                0.0
+            };
             let bar = federated.then(|| HostBar {
                 hosts: sources.iter().map(|s| (s.name.as_str(), &s.link)).collect(),
+                vitals: sources.iter().map(|s| host_vitals(&s.snapshot)).collect(),
                 selected,
             });
-            let shown = &sources[selected];
-            let live_from = join::unix_now() - slot_started.elapsed().as_secs_f64();
-            let shown_marks = marks
+            host_spans = bar
                 .as_ref()
-                .filter(|_| local == Some(selected))
-                .and_then(|m| m.marks(live_from, join::unix_now()));
-            let rows = render_marked(
-                &shown.channels,
-                &shown.snapshot,
-                &camera,
-                scroll,
-                alerts.view_dims(dims),
-                dims,
-                flat,
-                bar.as_ref(),
-                shown_marks.as_ref(),
-            );
+                .map(|b| b.hit_spans(if compare { 21 } else { 14 }, dims.0))
+                .unwrap_or_default();
+            let view_dims = alerts.view_dims(dims);
+            let rows = if compare && federated {
+                render_compare(&sources, view_dims, bar.as_ref().unwrap())
+            } else {
+                let shown = &sources[selected];
+                let live_from = join::unix_now() - slot_started.elapsed().as_secs_f64();
+                let shown_marks = marks
+                    .as_ref()
+                    .filter(|_| local == Some(selected) && opts.window == Window::Live2h)
+                    .and_then(|m| m.marks(live_from, join::unix_now()));
+                let windowed =
+                    if opts.window != Window::Live2h && local == Some(selected) && !options.demo {
+                        let stale = cached_history
+                            .as_ref()
+                            .is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(60));
+                        if stale {
+                            if let record::Loaded::Read(h) =
+                                record::load(record::default_path().as_deref())
+                            {
+                                cached_history = Some((Instant::now(), h));
+                            }
+                        }
+                        cached_history
+                            .as_ref()
+                            .map(|(_, h)| channels_for_window(h, opts.window, join::unix_now()))
+                    } else {
+                        None
+                    };
+                let channels_ref: &[Channel] = windowed.as_deref().unwrap_or(&shown.channels);
+                render_with_opts(
+                    channels_ref,
+                    &shown.snapshot,
+                    &camera,
+                    scroll,
+                    view_dims,
+                    dims,
+                    flat,
+                    bar.as_ref(),
+                    shown_marks.as_ref(),
+                    &opts,
+                    Some(&mut ridge_rows),
+                )
+            };
             buffer.present_rows(alerts.dress(rows, dims), dims)?;
             dirty = false;
             drawn = Instant::now();
         }
 
         // Off screen the loop wakes once a second, only to file sensor readings.
-        let budget = match (visible, flying) {
+        let budget = match (visible, flying || settling) {
             (false, _) => Duration::from_secs(1),
             (true, true) => Duration::from_millis(FRAME_MS).saturating_sub(frame_started.elapsed()),
             (true, false) => Duration::from_millis(250),
@@ -1686,6 +2398,41 @@ pub fn run(options: Options) -> std::io::Result<()> {
             }
             dirty = true;
         }
+        if let Event::Mouse(m) = input {
+            let (col, row) = (i64::from(m.column), i64::from(m.row));
+            let banner_offset = (dims.1.saturating_sub(alerts.view_dims(dims).1)) as i64;
+            let view_row = row - banner_offset;
+            match m.kind {
+                MouseEventKind::ScrollUp => {
+                    cam_target.2 = (cam_target.2 * 0.9).max(0.45);
+                    dirty = true;
+                }
+                MouseEventKind::ScrollDown => {
+                    cam_target.2 = (cam_target.2 * 1.1).min(2.5);
+                    dirty = true;
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if view_row == 0 {
+                        if let Some(&(hi, _, _)) = host_spans
+                            .iter()
+                            .find(|&&(_, c0, c1)| col >= c0 && col <= c1)
+                        {
+                            selected = hi;
+                            dirty = true;
+                        }
+                    } else if let Some(&(idx, _)) = ridge_rows.iter().find(|&&(_, r)| r == view_row)
+                    {
+                        opts.focus_ridge = if opts.focus_ridge == Some(idx) {
+                            None
+                        } else {
+                            Some(idx)
+                        };
+                        dirty = true;
+                    }
+                }
+                _ => {}
+            }
+        }
         if let Event::Key(key) = input {
             if key.kind == KeyEventKind::Release {
                 continue;
@@ -1693,7 +2440,16 @@ pub fn run(options: Options) -> std::io::Result<()> {
             dirty = true;
             let hosts = sources.len();
             match key.code {
-                KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+                KeyCode::Char('q') => return Ok(()),
+                KeyCode::Esc => {
+                    if opts.scrub.is_some() || opts.focus_ridge.is_some() || compare {
+                        opts.scrub = None;
+                        opts.focus_ridge = None;
+                        compare = false;
+                    } else {
+                        return Ok(());
+                    }
+                }
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     return Ok(())
                 }
@@ -1706,22 +2462,58 @@ pub fn run(options: Options) -> std::io::Result<()> {
                     }
                 }
                 KeyCode::Char(' ') => camera.fly = !camera.fly,
-                KeyCode::Left => camera.yaw = (camera.yaw - 0.08).max(-0.9),
-                KeyCode::Right => camera.yaw = (camera.yaw + 0.08).min(0.9),
-                KeyCode::Up => camera.lift = (camera.lift + 2.0).min(40.0),
-                KeyCode::Down => camera.lift = (camera.lift - 2.0).max(-14.0),
+                KeyCode::Left => cam_target.0 = (cam_target.0 - 0.08).max(-0.9),
+                KeyCode::Right => cam_target.0 = (cam_target.0 + 0.08).min(0.9),
+                KeyCode::Up => cam_target.1 = (cam_target.1 + 2.0).min(40.0),
+                KeyCode::Down => cam_target.1 = (cam_target.1 - 2.0).max(-14.0),
                 KeyCode::Char('+') | KeyCode::Char('=') => {
-                    camera.dolly = (camera.dolly * 0.9).max(0.45)
+                    cam_target.2 = (cam_target.2 * 0.9).max(0.45)
                 }
-                KeyCode::Char('-') => camera.dolly = (camera.dolly * 1.1).min(2.5),
+                KeyCode::Char('-') => cam_target.2 = (cam_target.2 * 1.1).min(2.5),
                 KeyCode::Char('0') => {
-                    camera = Camera {
-                        t: camera.t,
-                        fly: camera.fly,
-                        ..Camera::default()
+                    cam_target = (0.0, 0.0, 1.0);
+                    opts.scrub = None;
+                    opts.focus_ridge = None;
+                }
+                KeyCode::Char('C') => opts.theme = opts.theme.next(),
+                KeyCode::Char('a') => opts.auto_range = !opts.auto_range,
+                KeyCode::Char('w') => {
+                    opts.window = opts.window.next();
+                    opts.scrub = None;
+                }
+                KeyCode::Char('v') if federated => compare = !compare,
+                KeyCode::Char(',') | KeyCode::Char('[') => {
+                    camera.fly = false;
+                    let cur = opts.scrub.unwrap_or(0);
+                    opts.scrub = Some((cur + 1).min(HISTORY));
+                }
+                KeyCode::Char('.') | KeyCode::Char(']') => {
+                    if let Some(cur) = opts.scrub {
+                        opts.scrub = cur.checked_sub(1);
                     }
                 }
-                KeyCode::Char('f') => flat = !flat,
+                KeyCode::Char('j') => {
+                    let n = drawable(&sources[selected].channels).0.len();
+                    if n > 0 {
+                        opts.focus_ridge = Some(match opts.focus_ridge {
+                            None => 0,
+                            Some(i) => (i + 1) % n,
+                        });
+                    }
+                }
+                KeyCode::Char('k') => {
+                    let n = drawable(&sources[selected].channels).0.len();
+                    if n > 0 {
+                        opts.focus_ridge = Some(match opts.focus_ridge {
+                            None => n - 1,
+                            Some(i) => (i + n - 1) % n,
+                        });
+                    }
+                }
+                KeyCode::Char('f') => {
+                    compare = false;
+                    flat = !flat;
+                }
                 KeyCode::Char('!') => alerts.toggle_list(),
                 KeyCode::Char('m') => {
                     if let Some(marks) = &mut marks {
@@ -2119,6 +2911,7 @@ mod tests {
         );
         let bar = HostBar {
             hosts: vec![("here", &live), ("lab", &down)],
+            vitals: vec![],
             selected: 1,
         };
         let empty = channels_for(0);
@@ -2147,6 +2940,7 @@ mod tests {
         demo_prefill(&mut channels);
         let healthy = HostBar {
             hosts: vec![("here", &live), ("lab", &down)],
+            vitals: vec![],
             selected: 0,
         };
         let text = plain_text(&render(
@@ -2465,6 +3259,93 @@ mod tests {
         assert!(
             wide.contains("pid 48213"),
             "an unresolved process shows as its PID"
+        );
+    }
+
+    #[test]
+    fn scrub_auto_range_warm_start_windows_and_compare_work() {
+        let mut channels = channels_for(2);
+        demo_prefill(&mut channels);
+        for ch in &mut channels {
+            let last = *ch.history.back().unwrap();
+            ch.poll(last);
+        }
+        let snapshot = Snapshot {
+            pkg: vec![55.0],
+            power_w: Some(405.0),
+            gpus: vec![Gpu {
+                temp: Some(48.0),
+                util: Some(12.0),
+                used_gib: Some(32.0),
+                total_gib: Some(48.0),
+            }],
+            ..Snapshot::default()
+        };
+        assert_eq!(host_vitals(&snapshot), "55° 405W 32G");
+
+        let opts = ViewOpts {
+            auto_range: true,
+            focus_ridge: Some(1),
+            scrub: Some(18),
+            window: Window::Live2h,
+            theme: Theme::Obsidian,
+        };
+        let rows = render_with_opts(
+            &channels,
+            &snapshot,
+            &Camera::default(),
+            0.0,
+            (180, 45),
+            (180, 45),
+            false,
+            None,
+            None,
+            &opts,
+            None,
+        );
+        let text = plain_text(&rows);
+        assert!(text.contains("SCRUB -45m") && text.contains("AUTO"));
+
+        // Warm-start and multi-window aggregation from telemetry.jsonl rows.
+        let now = 1_795_000_000.0;
+        let hist = record::History {
+            rows: (0..120)
+                .map(|i| record::Row {
+                    v: 1,
+                    t: now as i64 - (120 - i) * 150,
+                    secs: 150,
+                    n: 75,
+                    power_w: Some(300.0 + i as f64),
+                    cpu_pct: Some(25.0),
+                    gpu_temp: Some(50.0),
+                    gpu_util: Some(40.0),
+                    mem_pct: Some(30.0),
+                })
+                .collect(),
+            skipped: 0,
+            newer: 0,
+        };
+        let mut cold = channels_for(1);
+        warm_start_from_history(&mut cold, &hist, now);
+        let pwr = cold.iter().find(|c| c.kind == Kind::Power).unwrap();
+        assert!(pwr.history.iter().any(|v| v.is_finite()));
+        let w24 = channels_for_window(&hist, Window::Hours24, now);
+        assert!(w24.iter().any(Channel::has_data));
+
+        // Multi-host compare view renders both hosts cleanly.
+        let mut s1 = Source::new("agentbox".into(), Feed::Local, 1);
+        s1.apply(snapshot.clone());
+        let mut s2 = Source::new("hp".into(), Feed::Local, 1);
+        s2.apply(snapshot);
+        let sources = vec![s1, s2];
+        let bar = HostBar {
+            hosts: sources.iter().map(|s| (s.name.as_str(), &s.link)).collect(),
+            vitals: sources.iter().map(|s| host_vitals(&s.snapshot)).collect(),
+            selected: 0,
+        };
+        let cmp = plain_text(&render_compare(&sources, (160, 40), &bar));
+        assert!(
+            cmp.contains("SYSTEMSCAPE COMPARE") && cmp.contains("agentbox") && cmp.contains("hp")
         );
     }
 }

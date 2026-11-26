@@ -49,7 +49,7 @@ mark for each 150 s slot of the two-hour window that holds one of these:
   up on a large history never stalls a frame. It polls every 30 s, **only
   while the view is on screen**, and immediately when the view comes back. Its
   limits are the activity view's: at most 1 MiB per file and 8 MiB per poll,
-  256 files and the newest 5,000 records.
+  2,048 files and the newest 25,000 records.
 - **`m`** hides or shows the marks. **`--no-marks`** never starts the
   collector, so the telemetry view opens no agent history at all. This is the
   behaviour from before this package.

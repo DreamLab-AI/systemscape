@@ -8,6 +8,7 @@ opens a repository, calls an API or sends history to a model.
 | Claude Code | `$HOME/.claude/projects/*/*.jsonl` |
 | Claude subagents | `$HOME/.claude/projects/*/*/subagents/*.jsonl` |
 | Codex | `$HOME/.codex/sessions/**/*.jsonl` |
+| Antigravity CLI | `$HOME/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl` |
 | Agentbox profiles | `$WORKSPACE/profiles/*/.claude/projects/` and `*/.codex/sessions/` |
 | Shared agent events | `$WORKSPACE/.agentbox/agent-events/events.jsonl` and numbered rotations |
 
@@ -33,12 +34,17 @@ Reads use retained offsets and small checkpoints. Incomplete lines wait for a
 later poll; inode replacement, truncation and checkpoint changes reset the reader.
 Arbitrary rewrites elsewhere in an already-read file are outside the append-oriented
 contract. Long lines and cold histories exceeding the tail limit are skipped and
-reported as limited. Discovery is bounded to 32,768 entries, 256 profiles and 256
+reported as limited. Discovery is bounded to 65,536 entries, 256 profiles and 2,048
 selected files, with bounded traversal depth and no recursion through child symlinks.
+The collector retains the newest 25,000 records.
 
 Tool records keep the tool's main argument: a file path, the first line of a
-command, a search pattern or a query, cut to 240 characters. Codex `exec` scripts
-are reduced to the tool called inside them and its first string argument.
+command, a search pattern, a query, or a recipient and topic for messaging tools
+(`SendMessage`), cut to 240 characters. Codex `exec` scripts are reduced to the
+tool called inside them and its first string argument. In the 3D callout and
+most-recent strip, leading `cd <dir> &&` / `cd <dir>;` shell prefixes are stripped
+for readability while the raw command remains in the detail view. Model names and
+per-turn token usage (deduplicated by message ID) are extracted when present.
 
 The renderer strips terminal controls and directional formatting from excerpts.
 It does not redact credentials typed into prompts or commands: this is a local operator view,

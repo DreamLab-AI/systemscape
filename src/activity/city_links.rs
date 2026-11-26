@@ -282,6 +282,7 @@ pub(super) struct Drawn {
 /// The ghost skyline and the roads as their own meshes (the ghost drawn as a
 /// wireframe, both before the towers so towers stand in front), and the arcs
 /// added to the towers' mesh so they sort among the floors.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn scene(
     city: &City<'_>,
     links: &Links<'_>,
@@ -289,6 +290,8 @@ pub(super) fn scene(
     scale: f64,
     tallest: f64,
     scene_rows: i64,
+    selected: usize,
+    t: f64,
     towers: &mut Mesh3D,
 ) -> (Mesh3D, Mesh3D, Drawn) {
     let mut ghost_mesh = Mesh3D::new(Vec::new(), Vec::new());
@@ -309,17 +312,24 @@ pub(super) fn scene(
 
     for &(parent, child) in &links.bridges {
         if let (Some(from), Some(to)) = (place(parent), place(child)) {
-            let colour = if live(child) {
+            let focused = parent == selected || child == selected;
+            let active = live(child);
+            let colour = if focused {
                 ARC
+            } else if active {
+                mix(ARC, (44, 52, 68), 0.25)
             } else {
-                mix(ARC, (44, 52, 68), 0.5)
+                mix(ARC, (44, 52, 68), 0.65)
             };
+            let pulse = active.then(|| (t * 0.48 + child as f64 * 0.27).fract());
             arc(
                 towers,
                 (from, top(parent)),
                 (to, top(child)),
                 tallest,
                 lay.stretch,
+                focused,
+                pulse,
                 colour,
             );
             drawn.bridges += 1;
@@ -367,12 +377,15 @@ fn two_sided(mesh: &mut Mesh3D, corners: [Vec3D; 4], c: Rgb) {
 /// `ceiling` (today's tallest tower), so it stays inside the fitted box. It is
 /// built of short pieces because the engine orders faces by their centres,
 /// and one long ribbon would sort wrongly against the floors it passes.
+#[allow(clippy::too_many_arguments)]
 fn arc(
     mesh: &mut Mesh3D,
     from: ((f64, f64), f64),
     to: ((f64, f64), f64),
     ceiling: f64,
     stretch: f64,
+    focused: bool,
+    pulse: Option<f64>,
     c: Rgb,
 ) {
     let (((x0, z0), y0), ((x1, z1), y1)) = (from, to);
@@ -381,20 +394,37 @@ fn arc(
         return;
     }
     let high = y0.max(y1);
-    let rise = (high + (0.6 * length).max(3.0)).min(ceiling) - high;
+    let max_rise = (ceiling - high).max(0.0);
+    // Keep arcs graceful and proportional rather than towering over the skyline
+    // or flattening into a clothesline across unrelated districts.
+    let want = (1.8 + 0.22 * length).min(4.8);
+    let rise = want.min(max_rise);
     let pieces = (length / 0.7).ceil().clamp(4.0, 24.0) as usize;
-    let half = 0.45 * stretch;
+    let half = if focused { 0.42 } else { 0.24 } * stretch;
     let (nx, nz) = (-(z1 - z0) / length * half, (x1 - x0) / length * half);
     let point = |s: f64| {
         let y = y0 + (y1 - y0) * s + rise.max(0.0) * 4.0 * s * (1.0 - s);
         (x0 + (x1 - x0) * s, y, z0 + (z1 - z0) * s)
     };
-    let side = (0.55 * c.0 as f64, 0.55 * c.1 as f64, 0.55 * c.2 as f64);
-    let side = (side.0 as u8, side.1 as u8, side.2 as u8);
     for k in 0..pieces {
-        let (a, b) = (
-            point(k as f64 / pieces as f64),
-            point((k + 1) as f64 / pieces as f64),
+        let s0 = k as f64 / pieces as f64;
+        let s1 = (k + 1) as f64 / pieces as f64;
+        let s_mid = 0.5 * (s0 + s1);
+        let (a, b) = (point(s0), point(s1));
+        // Travelling luminous packet along active delegation arcs.
+        let glow = pulse.map_or(0.0, |p| {
+            let d = (s_mid - p).abs();
+            (1.0 - d * 6.5).clamp(0.0, 1.0).powi(2)
+        });
+        let seg_c = if glow > 0.01 {
+            mix(c, (255, 240, 250), glow * 0.9)
+        } else {
+            c
+        };
+        let side = (
+            (0.55 * f64::from(seg_c.0)) as u8,
+            (0.55 * f64::from(seg_c.1)) as u8,
+            (0.55 * f64::from(seg_c.2)) as u8,
         );
         two_sided(
             mesh,
@@ -404,7 +434,7 @@ fn arc(
                 Vec3D::new(b.0 - nx, b.1, b.2 - nz),
                 Vec3D::new(a.0 - nx, a.1, a.2 - nz),
             ],
-            c,
+            seg_c,
         );
         let drop = 0.35_f64.min(a.1.min(b.1));
         two_sided(
@@ -488,13 +518,13 @@ fn skyline(
     scale: f64,
     ceiling: f64,
 ) -> (usize, usize, usize) {
-    let z = -lay.depth / 2.0 - 1.0; // behind the plates, inside the fitted box
     let (mut placed, mut cut, mut unplaced) = (0, 0, 0);
     for (name, heights) in &ghost.districts {
         let Some(district) = lay.districts.iter().find(|d| &d.name == name) else {
             unplaced += heights.len();
             continue;
         };
+        let z = (district.back - 1.0).max(-lay.depth / 2.0 - 1.0);
         let inset = 0.3 * lay.stretch;
         let inner = (district.left - district.right - 2.0 * inset).max(0.0);
         let room = ((inner / (0.6 * lay.stretch)).floor() as usize).max(1);
@@ -700,6 +730,7 @@ mod tests {
             source: "fixture".into(),
             parent: session.split_once('/').map(|(p, _)| p.into()),
             path: path.map(Into::into),
+            ..Event::default()
         }
     }
 
@@ -868,7 +899,17 @@ mod tests {
         let (lay, tallest, _) = city_view(&built, 0.0, 0.0, centre, frame);
         let scale = super::super::tower_scale(&built, &lay);
         let mut towers = Mesh3D::new(Vec::new(), Vec::new());
-        let (_, roads, drawn) = scene(&built, &links, &lay, scale, tallest, 38, &mut towers);
+        let (_, roads, drawn) = scene(
+            &built,
+            &links,
+            &lay,
+            scale,
+            tallest,
+            38,
+            0,
+            0.0,
+            &mut towers,
+        );
         assert_eq!((drawn.roads, drawn.more), (MAX_ROADS, 28 - MAX_ROADS));
         // Each road is up to three strips; a same-row pair needs no lane run.
         assert!((MAX_ROADS * 2..=MAX_ROADS * 3).contains(&roads.faces.len()));
@@ -911,7 +952,8 @@ mod tests {
         let (lay, tallest, _) = city_view(built, 0.0, 0.0, centre, frame);
         let scale = super::super::tower_scale(built, &lay);
         let mut towers = Mesh3D::new(Vec::new(), Vec::new());
-        let (ghost, roads, drawn) = scene(built, links, &lay, scale, tallest, 40, &mut towers);
+        let (ghost, roads, drawn) =
+            scene(built, links, &lay, scale, tallest, 40, 0, 0.0, &mut towers);
         let corners = city_corners(&lay, tallest);
         let (lo, hi) = corners.iter().fold(
             (Vec3D::splat(f64::MAX), Vec3D::splat(f64::MIN)),

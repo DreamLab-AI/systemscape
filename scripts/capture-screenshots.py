@@ -36,8 +36,8 @@ def draw_frame(lines, cols, rows):
     cell_w, cell_h, margin = 7, 14, 18
     image = Image.new('RGB', (cols * cell_w + 2 * margin, rows * cell_h + 2 * margin), '#101722')
     draw = ImageDraw.Draw(image)
+    colour, background = DEFAULT_FG, DEFAULT_BG
     for y, line in enumerate(lines[:rows]):
-        colour, background = DEFAULT_FG, DEFAULT_BG
         x = 0
         for chunk in re.split(r'(\x1b\[[0-9;]*m)', line):
             if chunk.startswith('\x1b['):

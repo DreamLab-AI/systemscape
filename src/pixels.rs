@@ -54,11 +54,123 @@ pub fn mix(a: Rgb, b: Rgb, t: f64) -> Rgb {
 /// partly covers instead of snapping from one colour to the next.
 const SAMPLES: usize = 2;
 
+/// Visual colour themes shared across Telemetry and Activity views (`C` key).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Theme {
+    #[default]
+    Midnight,
+    Obsidian,
+    Amber,
+    Frost,
+}
+
+impl Theme {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Midnight => Self::Obsidian,
+            Self::Obsidian => Self::Amber,
+            Self::Amber => Self::Frost,
+            Self::Frost => Self::Midnight,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Midnight => "",
+            Self::Obsidian => "OBSIDIAN",
+            Self::Amber => "AMBER",
+            Self::Frost => "FROST",
+        }
+    }
+
+    /// (zenith, horizon_bloom, foreground_fade)
+    pub fn sky(self) -> (Rgb, Rgb, Rgb) {
+        match self {
+            Self::Midnight => ((6, 9, 18), (24, 34, 58), (11, 16, 28)),
+            Self::Obsidian => ((2, 3, 7), (14, 24, 42), (4, 6, 12)),
+            Self::Amber => ((9, 6, 3), (38, 24, 11), (14, 9, 4)),
+            Self::Frost => ((10, 16, 28), (34, 52, 78), (16, 24, 38)),
+        }
+    }
+
+    pub fn panel(self) -> Rgb {
+        match self {
+            Self::Midnight => (10, 14, 22),
+            Self::Obsidian => (5, 7, 12),
+            Self::Amber => (14, 9, 5),
+            Self::Frost => (13, 20, 32),
+        }
+    }
+
+    pub fn hairline(self) -> Rgb {
+        match self {
+            Self::Midnight => (40, 54, 76),
+            Self::Obsidian => (34, 52, 74),
+            Self::Amber => (82, 54, 24),
+            Self::Frost => (62, 86, 114),
+        }
+    }
+
+    pub fn pill_bg(self) -> Rgb {
+        match self {
+            Self::Midnight => (22, 32, 48),
+            Self::Obsidian => (16, 26, 40),
+            Self::Amber => (42, 26, 12),
+            Self::Frost => (28, 44, 66),
+        }
+    }
+
+    pub fn accent(self) -> Rgb {
+        match self {
+            Self::Midnight => (63, 235, 255),
+            Self::Obsidian => (90, 250, 255),
+            Self::Amber => (255, 188, 66),
+            Self::Frost => (130, 225, 255),
+        }
+    }
+
+    /// Adapt a semantic channel/floor colour to the active theme.
+    /// `Midnight` leaves colours untouched; `Amber` maps into warm CRT phosphor
+    /// while preserving urgent reds; `Obsidian` boosts contrast; `Frost` cools.
+    pub fn tint(self, c: Rgb) -> Rgb {
+        match self {
+            Self::Midnight => c,
+            Self::Obsidian => {
+                // Slightly punchier saturation against pitch-black sky.
+                let avg = (u16::from(c.0) + u16::from(c.1) + u16::from(c.2)) / 3;
+                let boost = |v: u8| {
+                    let d = i32::from(v) - i32::from(avg);
+                    (i32::from(avg) + (d * 118) / 100).clamp(0, 255) as u8
+                };
+                (boost(c.0), boost(c.1), boost(c.2))
+            }
+            Self::Amber => {
+                // Preserve high-urgency red hues; map others to warm phosphor amber-gold.
+                if c.0 > 210 && c.1 < 100 && c.2 < 110 {
+                    (255, 84, 52)
+                } else {
+                    let lum =
+                        (0.30 * f64::from(c.0) + 0.58 * f64::from(c.1) + 0.12 * f64::from(c.2))
+                            / 255.0;
+                    // Subtle hue variation from the original channel so bands stay distinct.
+                    let shift = (f64::from(c.0) - f64::from(c.2)) / 510.0;
+                    let r = (255.0 * (0.28 + 0.72 * lum)).clamp(0.0, 255.0) as u8;
+                    let g = (195.0 * (0.20 + 0.78 * lum) + 28.0 * shift).clamp(0.0, 255.0) as u8;
+                    let b = (72.0 * (0.12 + 0.70 * lum) - 18.0 * shift).clamp(0.0, 255.0) as u8;
+                    (r, g, b)
+                }
+            }
+            Self::Frost => mix(c, (175, 222, 255), 0.18),
+        }
+    }
+}
+
 pub struct PixelCanvas {
     pub width: usize,
     pub rows: usize,
     samples: Vec<Rgb>,
-    text: Vec<Option<(char, Rgb)>>,
+    /// `(glyph, fg, optional explicit bg for pill badges)`.
+    text: Vec<Option<(char, Rgb, Option<Rgb>)>>,
 }
 
 impl PixelCanvas {
@@ -75,6 +187,87 @@ impl PixelCanvas {
             rows,
             samples,
             text: vec![None; width * rows],
+        }
+    }
+
+    /// A canvas with a cinematic atmospheric horizon bloom behind the 3D scene:
+    /// deep zenith at top, soft radial glow at `horizon_frac`, darker foreground below.
+    pub fn new_atmospheric(
+        width: usize,
+        rows: usize,
+        zenith: Rgb,
+        horizon: Rgb,
+        foreground: Rgb,
+        horizon_frac: f64,
+    ) -> Self {
+        let (sw, sh) = (width * SAMPLES, rows * 2 * SAMPLES);
+        let mut samples = Vec::with_capacity(sw * sh);
+        let h_y = (sh as f64 * horizon_frac).max(1.0);
+        let cx = sw as f64 * 0.5;
+        let max_dx = cx.max(1.0);
+        for y in 0..sh {
+            let yf = y as f64;
+            let base = if yf <= h_y {
+                let t = (yf / h_y).powf(1.35);
+                mix(zenith, horizon, t)
+            } else {
+                let t = ((yf - h_y) / (sh as f64 - h_y).max(1.0)).powf(0.9);
+                mix(horizon, foreground, t)
+            };
+            // Subtle centered horizon bloom in the band near `h_y`.
+            let dy = ((yf - h_y) / (sh as f64 * 0.24).max(1.0)).abs();
+            let v_glow = (1.0 - dy).clamp(0.0, 1.0).powi(2);
+            if v_glow < 0.01 {
+                samples.extend(std::iter::repeat_n(base, sw));
+            } else {
+                let bloom_target = mix(horizon, (130, 180, 235), 0.22);
+                for x in 0..sw {
+                    let dx = ((x as f64 - cx) / max_dx).abs();
+                    let h_glow = (1.0 - dx * 0.85).clamp(0.0, 1.0).powi(2);
+                    samples.push(mix(base, bloom_target, v_glow * h_glow * 0.45));
+                }
+            }
+        }
+        Self {
+            width,
+            rows,
+            samples,
+            text: vec![None; width * rows],
+        }
+    }
+
+    /// Soft wet-floor mirrored reflection: softly blends vertically flipped
+    /// scene samples from above `pivot_row` downward into the dark foreground.
+    pub fn reflect_band(&mut self, pivot_row: usize, band_rows: usize, max_alpha: f64) {
+        if pivot_row == 0 || band_rows == 0 || pivot_row >= self.rows {
+            return;
+        }
+        let stride = self.width * SAMPLES;
+        let pivot_sy = pivot_row * 2 * SAMPLES;
+        let band_sy = (band_rows * 2 * SAMPLES).min(self.rows * 2 * SAMPLES - pivot_sy);
+        if band_sy == 0 {
+            return;
+        }
+        for dy in 0..band_sy {
+            let src_sy = pivot_sy.saturating_sub(1 + dy * 2);
+            let dst_sy = pivot_sy + dy;
+            let fade = 1.0 - dy as f64 / band_sy as f64;
+            let alpha = max_alpha * fade * fade;
+            if alpha < 0.01 {
+                continue;
+            }
+            let src_row = src_sy * stride;
+            let dst_row = dst_sy * stride;
+            for sx in 0..stride {
+                let s = self.samples[src_row + sx];
+                let d = self.samples[dst_row + sx];
+                // Only reflect luminous scene pixels brighter than the dark floor.
+                let lum_s = u16::from(s.0) + u16::from(s.1) + u16::from(s.2);
+                let lum_d = u16::from(d.0) + u16::from(d.1) + u16::from(d.2);
+                if lum_s > lum_d + 24 {
+                    self.samples[dst_row + sx] = mix(d, s, alpha);
+                }
+            }
         }
     }
 
@@ -120,10 +313,61 @@ impl PixelCanvas {
         self.samples[start..end].fill(colour);
     }
 
+    /// Blend a cell-aligned rectangle towards `colour` by `alpha` (0..1),
+    /// giving floating callouts and overlays a readable backdrop over 3D scenes.
+    pub fn tint_rect(
+        &mut self,
+        col: i64,
+        row: i64,
+        width: i64,
+        height: i64,
+        colour: Rgb,
+        alpha: f64,
+    ) {
+        let x0 = col.clamp(0, self.width as i64) as usize * SAMPLES;
+        let x1 = (col + width).clamp(0, self.width as i64) as usize * SAMPLES;
+        let y0 = row.clamp(0, self.rows as i64) as usize * 2 * SAMPLES;
+        let y1 = (row + height).clamp(0, self.rows as i64) as usize * 2 * SAMPLES;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let stride = self.width * SAMPLES;
+        for sy in y0..y1 {
+            let row_start = sy * stride;
+            for sx in x0..x1 {
+                let idx = row_start + sx;
+                self.samples[idx] = mix(self.samples[idx], colour, alpha);
+            }
+        }
+    }
+
     /// Write text into the cell layer, clipped to the canvas. Wide characters
     /// take two cells and zero-width ones are dropped, so every row keeps
     /// exactly the canvas width on screen.
     pub fn label(&mut self, col: i64, row: i64, text: &str, colour: Rgb) {
+        self.label_bg(col, row, text, colour, None);
+    }
+
+    /// Draw a padded pill badge (` text `) with an explicit tinted background,
+    /// returning the column immediately after the pill.
+    pub fn pill(&mut self, col: i64, row: i64, text: &str, fg: Rgb, bg: Rgb) -> i64 {
+        let padded = format!(" {text} ");
+        let w: i64 = padded.chars().map(|c| char_width(c) as i64).sum();
+        self.label_bg(col, row, &padded, fg, Some(bg));
+        col + w
+    }
+
+    /// Draw a subtle full-width horizontal hairline divider on `row`.
+    pub fn hairline(&mut self, row: i64, colour: Rgb) {
+        if row < 0 || row >= self.rows as i64 {
+            return;
+        }
+        let line = "─".repeat(self.width);
+        self.label(0, row, &line, colour);
+    }
+
+    /// Write text with an optional explicit cell background colour.
+    pub fn label_bg(&mut self, col: i64, row: i64, text: &str, colour: Rgb, bg: Option<Rgb>) {
         if row < 0 || row >= self.rows as i64 {
             return;
         }
@@ -140,9 +384,9 @@ impl PixelCanvas {
             }
             if x >= 0 {
                 let glyph = if cells == 2 && x + 1 >= width { ' ' } else { c };
-                self.put(base, x as usize, glyph, colour);
+                self.put(base, x as usize, glyph, colour, bg);
                 if glyph != ' ' && cells == 2 {
-                    self.put(base, x as usize + 1, CONTINUATION, colour);
+                    self.put(base, x as usize + 1, CONTINUATION, colour, bg);
                 }
             }
             x += if x + 1 >= width { 1 } else { cells };
@@ -150,19 +394,20 @@ impl PixelCanvas {
     }
 
     /// Set one cell, blanking the other half of any wide character it splits.
-    fn put(&mut self, base: usize, x: usize, c: char, colour: Rgb) {
-        let continuation = |cell: Option<(char, Rgb)>| matches!(cell, Some((CONTINUATION, _)));
+    fn put(&mut self, base: usize, x: usize, c: char, colour: Rgb, bg: Option<Rgb>) {
+        let continuation =
+            |cell: Option<(char, Rgb, Option<Rgb>)>| matches!(cell, Some((CONTINUATION, _, _)));
         let old = self.text[base + x];
         if continuation(old) {
             // Over the right half of a wide character: blank its left half.
             if x > 0 {
-                self.text[base + x - 1] = Some((' ', colour));
+                self.text[base + x - 1] = Some((' ', colour, bg));
             }
         } else if x + 1 < self.width && continuation(self.text[base + x + 1]) {
             // Over the left half of a wide character: drop its right half.
             self.text[base + x + 1] = None;
         }
-        self.text[base + x] = Some((c, colour));
+        self.text[base + x] = Some((c, colour, bg));
     }
 
     /// One ANSI string per terminal row, each covering the full width.
@@ -176,9 +421,10 @@ impl PixelCanvas {
                 let bottom = self.pixel(x, row * 2 + 1);
                 let (glyph, want_fg, want_bg) = match self.text[row * self.width + x] {
                     // The wide character to the left already covers this cell.
-                    Some((CONTINUATION, _)) => continue,
-                    // Darken the scene behind text so labels stay readable.
-                    Some((c, colour)) => {
+                    Some((CONTINUATION, _, _)) => continue,
+                    // Explicit pill background, or darken the scene behind text for legibility.
+                    Some((c, colour, Some(pill))) => (c, Some(colour), pill),
+                    Some((c, colour, None)) => {
                         (c, Some(colour), mix(mix(top, bottom, 0.5), (0, 0, 0), 0.5))
                     }
                     None if top == bottom => (' ', None, top),

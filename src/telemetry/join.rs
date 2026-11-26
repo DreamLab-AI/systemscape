@@ -164,29 +164,51 @@ fn activity_collector() -> Collector {
 
 /// The legend and the newest labels on one row, from `col`, in at most
 /// `room` columns: `✕ error ◆ commit ↳ agent · m · -4m 3 errors · VisionFlow`.
+/// Each slot label is kept whole so a narrow pane never leaves a dangling glyph.
 pub(crate) fn legend(canvas: &mut PixelCanvas, marks: &TimeMarks, col: i64, row: i64, room: usize) {
-    let mut text: Vec<(String, Rgb)> = Vec::new();
+    let mut groups: Vec<Vec<(String, Rgb)>> = Vec::new();
+    let mut head = Vec::new();
     for kind in Kind::ALL {
-        text.push((format!("{} ", kind.glyph()), kind.hue()));
-        text.push((format!("{} ", kind.name()), LEGEND_TEXT));
+        head.push((format!("{} ", kind.glyph()), kind.hue()));
+        head.push((format!("{} ", kind.name()), LEGEND_TEXT));
     }
-    text.push(("· m".into(), LEGEND_TEXT));
-    for slot in marks.slots.iter().take(3) {
-        text.push((" · ".into(), LEGEND_TEXT));
-        text.push((slot.top().glyph().to_string(), slot.top().hue()));
-        text.push((format!(" {}", slot.label(marks.now)), LEGEND_TEXT));
+    head.push(("· m".into(), LEGEND_TEXT));
+    groups.push(head);
+    for slot in marks.slots.iter().take(4) {
+        groups.push(vec![
+            (" · ".into(), LEGEND_TEXT),
+            (slot.top().glyph().to_string(), slot.top().hue()),
+            (format!(" {}", slot.label(marks.now)), LEGEND_TEXT),
+        ]);
     }
     if marks.more > 0 {
-        text.push((format!(" · +{} more", marks.more), LEGEND_TEXT));
+        groups.push(vec![(format!(" · +{} more", marks.more), LEGEND_TEXT)]);
     }
     let mut used = 0usize;
-    for (piece, colour) in text {
-        let width = crate::sensors::columns(&piece);
+    for (i, group) in groups.into_iter().enumerate() {
+        let width: usize = group
+            .iter()
+            .map(|(piece, _)| crate::sensors::columns(piece))
+            .sum();
         if used + width > room {
+            // Always draw as much of the base legend key as fits, but never split a slot entry.
+            if i == 0 {
+                for (piece, colour) in group {
+                    let w = crate::sensors::columns(&piece);
+                    if used + w > room {
+                        break;
+                    }
+                    canvas.label(col + used as i64, row, &piece, colour);
+                    used += w;
+                }
+            }
             break;
         }
-        canvas.label(col + used as i64, row, &piece, colour);
-        used += width;
+        for (piece, colour) in group {
+            let w = crate::sensors::columns(&piece);
+            canvas.label(col + used as i64, row, &piece, colour);
+            used += w;
+        }
     }
 }
 
@@ -400,5 +422,39 @@ mod tests {
             !marks.slots.is_empty(),
             "the demo's records fall in the last two hours"
         );
+    }
+
+    #[test]
+    fn legend_never_leaves_a_dangling_orphan_glyph_when_truncated() {
+        use crate::activity::marks::{bucket, Hit};
+        let now = 1_000_000.0;
+        let hits = [
+            Hit {
+                at: now - 60.0,
+                kind: Kind::Error,
+                project: "migrator".into(),
+            },
+            Hit {
+                at: now - 300.0,
+                kind: Kind::Error,
+                project: "agentbox".into(),
+            },
+            Hit {
+                at: now - 600.0,
+                kind: Kind::Commit,
+                project: "systemscape".into(),
+            },
+        ];
+        let marks = bucket(&hits, now - 10.0, now, 150.0, 48);
+        for room in [40, 65, 85, 108, 200] {
+            let mut canvas = PixelCanvas::new(216, 2, (0, 0, 0), (0, 0, 0));
+            legend(&mut canvas, &marks, 1, 0, room);
+            let line = plain(&canvas.rows());
+            let trimmed = line.lines().next().unwrap().trim_end();
+            assert!(
+                !trimmed.ends_with('✕') && !trimmed.ends_with('◆') && !trimmed.ends_with('↳'),
+                "room {room} left dangling glyph: {trimmed:?}"
+            );
+        }
     }
 }

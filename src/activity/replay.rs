@@ -556,6 +556,7 @@ mod tests {
             source: "fixture".into(),
             parent: None,
             path: None,
+            ..Event::default()
         }
     }
 

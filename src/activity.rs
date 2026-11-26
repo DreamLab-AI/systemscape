@@ -5,13 +5,16 @@
 //! thing. The flat view (`f`, Enter, or any small pane) is for detail: every
 //! session and every record of the selected one. Records are evidence of logged
 //! activity; "active" only means a record arrived within the last few minutes.
-use crate::activity_data::{Collector, Event};
-use crate::pixels::{mix, PixelCanvas, Rgb};
+use crate::activity_data::{compact_action, format_tokens, Collector, Event};
+use crate::pixels::{mix, PixelCanvas, Rgb, Theme};
 use crate::telemetry::quad;
 use crate::{
     ColChar, Colour, DisplayMode, Face, Mesh3D, Modifier, Transform3D, Vec2D, Vec3D, Viewport,
 };
-use crossterm::event::{self, Event as Input, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, Event as Input, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton,
+    MouseEventKind,
+};
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
@@ -35,8 +38,6 @@ const PITCH: f64 = 3.2; // spacing between tower centres
 const LIVE_SECS: f64 = 300.0; // a record this recent counts as "active"
 const DWELL_SECS: f64 = 6.0; // tour time on each session
 const FOV: f64 = 48.0;
-const SKY_TOP: Rgb = (7, 10, 20);
-const SKY_HORIZON: Rgb = (20, 27, 44);
 const PANEL: Rgb = (10, 14, 22);
 const MUTED: Rgb = (126, 144, 164);
 const BRIGHT: Rgb = (204, 219, 235);
@@ -154,6 +155,87 @@ impl Mark {
     }
 }
 
+/// Time window grouping for the activity city.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Scope {
+    #[default]
+    UtcDay,
+    LocalDay,
+    Rolling24h,
+}
+
+impl Scope {
+    fn next(self) -> Self {
+        match self {
+            Self::UtcDay => Self::LocalDay,
+            Self::LocalDay => Self::Rolling24h,
+            Self::Rolling24h => Self::UtcDay,
+        }
+    }
+
+    fn tag(self) -> &'static str {
+        match self {
+            Self::UtcDay => "",
+            Self::LocalDay => " · LOCAL",
+            Self::Rolling24h => " · 24H",
+        }
+    }
+}
+
+/// Quick session filter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Filter {
+    #[default]
+    All,
+    Active,
+    Attention,
+}
+
+impl Filter {
+    fn next(self) -> Self {
+        match self {
+            Self::All => Self::Active,
+            Self::Active => Self::Attention,
+            Self::Attention => Self::All,
+        }
+    }
+
+    fn tag(self) -> &'static str {
+        match self {
+            Self::All => "",
+            Self::Active => " · ACTIVE ONLY",
+            Self::Attention => " · ERRORS/STUCK",
+        }
+    }
+}
+
+/// What drives tower height.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum HeightMode {
+    #[default]
+    Actions,
+    Tokens,
+    Duration,
+}
+
+impl HeightMode {
+    fn next(self) -> Self {
+        match self {
+            Self::Actions => Self::Tokens,
+            Self::Tokens => Self::Duration,
+            Self::Duration => Self::Actions,
+        }
+    }
+
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Actions => "",
+            Self::Tokens => " · HEIGHT:TOKENS",
+            Self::Duration => " · HEIGHT:TIME",
+        }
+    }
+}
+
 struct State {
     /// Index into the day's sessions, newest first; follows `key` across updates.
     selected: usize,
@@ -177,6 +259,16 @@ struct State {
     /// A replay of one day at a cut-off time; `None` is the live view.
     replay: Option<replay::Replay>,
     heat: heat::Heat,
+    scope: Scope,
+    filter: Filter,
+    height_mode: HeightMode,
+    theme: Theme,
+    search: String,
+    searching: bool,
+    /// Projected screen bounds (session_index, col0, row0, col1, row1) for mouse click picking.
+    hit_towers: Vec<(usize, i64, i64, i64, i64)>,
+    /// Strip top row and item count for mouse picking.
+    hit_strip: (i64, usize),
 }
 
 impl Default for State {
@@ -199,6 +291,14 @@ impl Default for State {
             links: city_links::Show::default(),
             replay: None,
             heat: heat::Heat::default(),
+            scope: Scope::UtcDay,
+            filter: Filter::All,
+            height_mode: HeightMode::Actions,
+            theme: Theme::Midnight,
+            search: String::new(),
+            searching: false,
+            hit_towers: Vec::new(),
+            hit_strip: (0, 0),
         }
     }
 }
@@ -224,6 +324,32 @@ impl Session<'_> {
 
     fn newest(&self) -> &Event {
         self.records[self.records.len() - 1]
+    }
+
+    fn model(&self) -> Option<&str> {
+        self.records.iter().rev().find_map(|e| e.model.as_deref())
+    }
+
+    fn total_tokens(&self) -> u64 {
+        self.records.iter().filter_map(|e| e.tokens).sum()
+    }
+
+    fn duration_secs(&self) -> f64 {
+        let first = seconds(&self.records[0].at);
+        (self.last - first).max(0.0)
+    }
+
+    fn matches_query(&self, needle: &str) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        let q = needle.to_ascii_lowercase();
+        let has = |s: &str| s.to_ascii_lowercase().contains(&q);
+        has(self.project)
+            || has(self.agent)
+            || has(self.id)
+            || self.model().is_some_and(has)
+            || self.records.iter().rev().take(20).any(|e| has(&e.text))
     }
 
     /// Status dot: stuck on a repeated failure, a recent failure, recent activity, or idle.
@@ -259,7 +385,21 @@ fn seconds(at: &str) -> f64 {
         .unwrap_or(0.0)
 }
 
+fn local_day(at: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(at)
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d")
+                .to_string()
+        })
+        .unwrap_or_else(|_| at.get(..10).unwrap_or("?").to_owned())
+}
+
 fn city<'a>(events: &'a [Event], state: &mut State) -> City<'a> {
+    city_at(events, state, unix_now())
+}
+
+fn city_at<'a>(events: &'a [Event], state: &mut State, now: f64) -> City<'a> {
     let days: Vec<_> = events
         .iter()
         .filter_map(|e| e.at.get(..10))
@@ -276,10 +416,36 @@ fn city<'a>(events: &'a [Event], state: &mut State) -> City<'a> {
         }),
         None => 0,
     };
-    let day = days.get(index).copied().unwrap_or("No history");
+    let mut day = days.get(index).copied().unwrap_or("No history").to_owned();
     let mut by_session: HashMap<(&str, &str), usize> = HashMap::new();
     let mut sessions: Vec<Session<'a>> = Vec::new();
-    for event in events.iter().filter(|e| e.at.starts_with(day)) {
+    let scope = if state.replay.is_some() {
+        Scope::UtcDay
+    } else {
+        state.scope
+    };
+    let chosen_local = (scope == Scope::LocalDay).then(|| {
+        state.day.clone().unwrap_or_else(|| {
+            events
+                .iter()
+                .map(|e| local_day(&e.at))
+                .max()
+                .unwrap_or_else(|| "No history".into())
+        })
+    });
+    if let Some(ref ld) = chosen_local {
+        day = ld.clone();
+    } else if scope == Scope::Rolling24h {
+        day = "last 24h".into();
+    }
+    let cutoff_24h = now - 86_400.0;
+    for event in events.iter().filter(|e| match scope {
+        Scope::UtcDay => e.at.starts_with(&day),
+        Scope::LocalDay => chosen_local
+            .as_deref()
+            .is_some_and(|ld| local_day(&e.at) == ld),
+        Scope::Rolling24h => seconds(&e.at) >= cutoff_24h,
+    }) {
         let slot = *by_session
             .entry((event.agent.as_str(), event.session.as_str()))
             .or_insert_with(|| {
@@ -303,6 +469,21 @@ fn city<'a>(events: &'a [Event], state: &mut State) -> City<'a> {
         session.project = &newest.project;
         session.last = seconds(&newest.at);
     }
+    // Apply status filter and search query (never during replay so replay stays faithful).
+    if state.replay.is_none() {
+        match state.filter {
+            Filter::All => {}
+            Filter::Active => sessions.retain(|s| now - s.last < LIVE_SECS),
+            Filter::Attention => sessions.retain(|s| {
+                crate::insight::stuck_run(&s.records).is_some()
+                    || s.count(|m| m == Mark::Failure) > 0
+            }),
+        }
+        if !state.search.is_empty() {
+            let q = state.search.clone();
+            sessions.retain(|s| s.matches_query(&q));
+        }
+    }
     sessions.sort_by(|a, b| {
         b.last
             .total_cmp(&a.last)
@@ -320,7 +501,7 @@ fn city<'a>(events: &'a [Event], state: &mut State) -> City<'a> {
         }
     }
     City {
-        day: day.into(),
+        day,
         days,
         index,
         sessions,
@@ -422,6 +603,9 @@ struct District {
     /// World x of the left and right screen edges (left is the larger x).
     left: f64,
     right: f64,
+    /// World z of the front and back edges (front is the larger z).
+    front: f64,
+    back: f64,
 }
 
 struct Layout {
@@ -435,14 +619,25 @@ struct Layout {
     hidden: usize,
 }
 
-/// Districts run left to right in order of recent activity; within a district
-/// the most recent sessions stand at the front, and a subagent stands beside
-/// its parent in the same row (see `family`).
+/// Districts run left to right in order of recent activity (wrapping into two
+/// campus rows when more than four projects are present so far-right districts
+/// do not foreshorten into tiny nubs). Within a district the most recent
+/// sessions stand at the front, and a subagent is anchored to its parent's
+/// district and row so delegation arcs stay compact and local.
 fn layout(city: &City<'_>, stretch: f64) -> Layout {
     let visible = city.sessions.len().min(MAX_TOWERS);
+    // Anchor subagents to their parent's district whenever the parent is drawn,
+    // preventing cross-city clothesline arcs when a subagent changed cwd.
+    let parent_project: HashMap<(&str, &str), &str> = city.sessions[..visible]
+        .iter()
+        .map(|s| ((s.agent, s.id), s.project))
+        .collect();
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for (i, session) in city.sessions.iter().take(visible).enumerate() {
-        let name = district_name(session.project);
+        let effective_project = city_links::parent_of(session)
+            .and_then(|p| parent_project.get(&(session.agent, p)).copied())
+            .unwrap_or(session.project);
+        let name = district_name(effective_project);
         let slot = match groups.iter().position(|(n, _)| n == name) {
             Some(slot) => slot,
             None if groups.len() < MAX_DISTRICTS => {
@@ -457,7 +652,7 @@ fn layout(city: &City<'_>, stretch: f64) -> Layout {
         groups[slot].1.push(i);
     }
     let rows = 3usize;
-    let depth = rows as f64 * PITCH;
+    let row_depth = rows as f64 * PITCH;
     let (margin, gap) = (0.5 * stretch, 1.8 * stretch);
     let pitch = PITCH * stretch;
     // Subagents stand beside their parents, which may leave gaps in the grid.
@@ -466,29 +661,65 @@ fn layout(city: &City<'_>, stretch: f64) -> Layout {
         .map(|(_, members)| family::slots(&city.sessions, members, rows))
         .collect();
     let columns = |slots: &[usize]| slots.iter().max().map_or(0, |s| s / rows + 1);
-    let width: f64 = slots
+    let spans: Vec<f64> = slots
         .iter()
-        .map(|slots| columns(slots) as f64 * pitch + 2.0 * margin)
-        .sum::<f64>()
-        + gap * groups.len().saturating_sub(1) as f64;
-    // The camera looks down -z with a left-handed view: screen-right is world -x.
-    let to_x = |p: f64| width / 2.0 - p;
-    let (mut towers, mut districts, mut cursor) = (Vec::new(), Vec::new(), 0.0);
-    for ((name, members), slots) in groups.into_iter().zip(slots) {
-        let span = columns(&slots) as f64 * pitch + 2.0 * margin;
-        for (session, i) in members.into_iter().zip(slots) {
-            towers.push(Tower {
-                session,
-                x: to_x(cursor + margin + ((i / rows) as f64 + 0.5) * pitch),
-                z: depth / 2.0 - ((i % rows) as f64 + 0.5) * PITCH,
-            });
+        .map(|s| columns(s) as f64 * pitch + 2.0 * margin)
+        .collect();
+    let two_rows = groups.len() > 4;
+    let split = if two_rows {
+        groups.len().div_ceil(2)
+    } else {
+        groups.len()
+    };
+    let row_width = |range: std::ops::Range<usize>| -> f64 {
+        let count = range.end.saturating_sub(range.start);
+        if count == 0 {
+            return 0.0;
         }
-        districts.push(District {
-            name,
-            left: to_x(cursor),
-            right: to_x(cursor + span),
-        });
-        cursor += span + gap;
+        spans[range].iter().sum::<f64>() + gap * (count - 1) as f64
+    };
+    let front_w = row_width(0..split);
+    let back_w = row_width(split..groups.len());
+    let width = front_w.max(back_w);
+    let row_gap = 3.0;
+    let depth = if two_rows {
+        2.0 * row_depth + row_gap
+    } else {
+        row_depth
+    };
+    let (mut towers, mut districts) = (Vec::new(), Vec::new());
+    let band_specs: Vec<(std::ops::Range<usize>, f64, f64)> = if two_rows {
+        vec![
+            (0..split, front_w, depth / 2.0),
+            (split..groups.len(), back_w, -row_gap / 2.0),
+        ]
+    } else {
+        vec![(0..groups.len(), front_w, depth / 2.0)]
+    };
+    for (range, band_w, z_front) in band_specs {
+        let z_back = z_front - row_depth;
+        let to_x = |p: f64| band_w / 2.0 - p;
+        let mut cursor = 0.0;
+        for idx in range {
+            let (ref name, ref members) = groups[idx];
+            let mem_slots = &slots[idx];
+            let span = spans[idx];
+            for (&session, &i) in members.iter().zip(mem_slots.iter()) {
+                towers.push(Tower {
+                    session,
+                    x: to_x(cursor + margin + ((i / rows) as f64 + 0.5) * pitch),
+                    z: z_front - ((i % rows) as f64 + 0.5) * PITCH,
+                });
+            }
+            districts.push(District {
+                name: name.clone(),
+                left: to_x(cursor),
+                right: to_x(cursor + span),
+                front: z_front,
+                back: z_back,
+            });
+            cursor += span + gap;
+        }
     }
     Layout {
         towers,
@@ -503,6 +734,27 @@ fn layout(city: &City<'_>, stretch: f64) -> Layout {
 /// Unscaled height of a session's full stack.
 fn raw_height(session: &Session<'_>) -> f64 {
     session.records.iter().map(|e| Mark::of(e).weight()).sum()
+}
+
+/// Session height multiplier for alternative height modes (Tokens / Duration).
+fn height_factor(session: &Session<'_>, mode: HeightMode) -> f64 {
+    let base = raw_height(session).max(0.001);
+    match mode {
+        HeightMode::Actions => 1.0,
+        HeightMode::Tokens => {
+            let tok = session.total_tokens();
+            if tok == 0 {
+                1.0
+            } else {
+                // Scale smoothly by log/sqrt-like ratio so big token sessions stand out.
+                (tok as f64 / 15_000.0).max(0.5) / base
+            }
+        }
+        HeightMode::Duration => {
+            let mins = (session.duration_secs() / 60.0).max(0.5);
+            mins / base
+        }
+    }
 }
 
 /// A session's floors, ground to top. Records thinner than `MIN_BAND` after
@@ -584,9 +836,9 @@ fn floor(
     }
     let shade = |f: f64| mix((6, 8, 14), base, f);
     for (indices, c) in [
-        ([2usize, 3, 1, 0], Some(shade(0.55))), // +x
-        ([4, 5, 7, 6], Some(shade(0.55))),      // -x
-        ([1, 3, 7, 5], Some(shade(0.88))),      // +z, facing the camera
+        ([2usize, 3, 1, 0], Some(shade(0.66))), // +x, catches key light
+        ([4, 5, 7, 6], Some(shade(0.46))),      // -x, shaded side
+        ([1, 3, 7, 5], Some(shade(0.90))),      // +z, facing the camera
         ([0, 1, 5, 4], roof),
     ] {
         if let Some(c) = c {
@@ -618,6 +870,7 @@ fn tower_scale(city: &City<'_>, lay: &Layout) -> f64 {
 
 /// Ground plates and towers as two meshes; the ground is drawn first so the
 /// engine's per-face depth sort never puts a plate over a tower.
+#[allow(clippy::too_many_arguments)]
 fn build_scene(
     city: &City<'_>,
     lay: &Layout,
@@ -625,71 +878,208 @@ fn build_scene(
     t: f64,
     now: f64,
     heat: Option<&heat::Tint>,
+    height_mode: HeightMode,
+    theme: Theme,
+    ceiling: f64,
 ) -> (Mesh3D, Mesh3D) {
     let mut ground = Mesh3D::new(Vec::new(), Vec::new());
     let mut towers = Mesh3D::new(Vec::new(), Vec::new());
+    let (_, horizon, _) = theme.sky();
+    let two_rows = lay.districts.len() > 4;
     let selected_district = lay
         .towers
         .iter()
         .position(|t| t.session == selected)
         .map(|i| {
-            let x = lay.towers[i].x;
-            lay.districts
-                .iter()
-                .position(|d| x <= d.left && x >= d.right)
+            let tw = &lay.towers[i];
+            lay.districts.iter().position(|d| {
+                tw.x <= d.left && tw.x >= d.right && tw.z <= d.front && tw.z >= d.back
+            })
         });
     for (i, district) in lay.districts.iter().enumerate() {
         let lit = selected_district == Some(Some(i));
+        let (x0, x1) = (district.right, district.left);
+        let (z0, z1) = (district.back - 0.4, district.front + 0.4);
+        // Soft contact-shadow apron grounding each district plate.
         quad(
             &mut ground,
-            district.right,
-            district.left,
-            0.0,
-            -lay.depth / 2.0 - 0.4,
-            lay.depth / 2.0 + 0.4,
-            if lit { (58, 76, 104) } else { (36, 47, 68) },
+            x0 - 0.35,
+            x1 + 0.35,
+            -0.02,
+            z0 - 0.35,
+            z1 + 0.35,
+            mix(theme.panel(), (2, 4, 8), 0.72),
         );
+        // Crisp bevelled rim border: electric accent for selected district, subtle slate for others.
+        let rim = if lit {
+            mix(theme.accent(), (255, 255, 255), 0.15)
+        } else {
+            mix(horizon, (80, 102, 134), 0.45)
+        };
+        quad(
+            &mut ground,
+            x0 - 0.14,
+            x1 + 0.14,
+            -0.005,
+            z0 - 0.14,
+            z1 + 0.14,
+            rim,
+        );
+        let plate_c = if lit {
+            mix(theme.pill_bg(), (64, 88, 122), 0.65)
+        } else {
+            mix(theme.panel(), (36, 47, 68), 0.78)
+        };
+        quad(&mut ground, x0, x1, 0.0, z0, z1, plate_c);
     }
     let scale = tower_scale(city, lay);
+    let any_live = lay
+        .towers
+        .iter()
+        .any(|t| now - city.sessions[t.session].last < LIVE_SECS);
+    // When using an alternative height mode, re-normalise against the city cap.
+    let mode_scale = if height_mode == HeightMode::Actions {
+        1.0
+    } else {
+        let max_h = lay
+            .towers
+            .iter()
+            .map(|t| {
+                let s = &city.sessions[t.session];
+                raw_height(s) * height_factor(s, height_mode)
+            })
+            .fold(0.001_f64, f64::max);
+        (height_cap(lay) / max_h).min(1.0) / scale.max(1e-6)
+    };
     for tower in &lay.towers {
         let session = &city.sessions[tower.session];
-        let live = now - session.last < LIVE_SECS;
-        let floors = bands(session, scale);
+        let age_s = (now - session.last).max(0.0);
+        let live = age_s < LIVE_SECS;
+        let stuck = crate::insight::stuck_run(&session.records).is_some();
+        let failed = Mark::of(session.newest()) == Mark::Failure && age_s < 3.0 * LIVE_SECS;
+        let eff_scale = scale * height_factor(session, height_mode) * mode_scale;
+        let floors = bands(session, eff_scale);
+        let back_haze = if two_rows && tower.z < 0.0 { 0.15 } else { 0.0 };
+        // Ambient contact shadow & subtle light puddle on the plate beneath each tower.
+        if live || stuck || failed {
+            let glow_c = if stuck || failed {
+                RED
+            } else {
+                theme.tint(Mark::of(session.newest()).hue())
+            };
+            quad(
+                &mut ground,
+                tower.x - lay.stretch * 1.32,
+                tower.x + lay.stretch * 1.32,
+                0.015,
+                tower.z - 1.32,
+                tower.z + 1.32,
+                mix(theme.pill_bg(), glow_c, 0.28),
+            );
+        } else {
+            quad(
+                &mut ground,
+                tower.x - lay.stretch * 1.18,
+                tower.x + lay.stretch * 1.18,
+                0.01,
+                tower.z - 1.18,
+                tower.z + 1.18,
+                mix(theme.panel(), (3, 5, 10), 0.65),
+            );
+        }
         let mut y = 0.0;
+        // Graduated recency dimming: avoid turning the entire city muddy brown
+        // the moment all sessions pass 5 minutes idle.
+        let base_dim: f64 = if live {
+            0.0
+        } else if age_s < 1800.0 {
+            0.16
+        } else if age_s < 10_800.0 {
+            0.30
+        } else {
+            0.44
+        };
+        let dim = if any_live {
+            base_dim
+        } else {
+            (base_dim - 0.14).max(0.0)
+        };
         for (i, (height, mark)) in floors.iter().enumerate() {
-            let mut base = mark.hue();
-            if !live {
-                base = mix(base, (44, 52, 68), 0.55); // idle sessions recede
+            let mut base = theme.tint(mark.hue());
+            if dim > 0.0 {
+                base = mix(base, (38, 46, 64), dim);
             }
             if tower.session == selected {
-                base = mix(base, (255, 255, 255), 0.14);
+                base = mix(base, (255, 255, 255), 0.16);
             }
             if let Some(heat) = heat {
                 base = heat.floor(
                     &session.records,
-                    scale,
+                    eff_scale,
                     (y, y + height),
                     tower.session == selected,
                 );
             }
-            let roof = (i + 1 == floors.len()).then(|| {
-                // Active towers carry a slow beacon on the roof.
-                let pulse = if live {
-                    0.35 + 0.3 * (t * 3.0).sin()
+            if back_haze > 0.0 {
+                base = mix(base, horizon, back_haze);
+            }
+            let is_top = i + 1 == floors.len();
+            let roof_colour = is_top.then(|| {
+                if stuck || failed {
+                    let pulse = 0.25 + 0.25 * (t * 4.0).sin();
+                    mix(RED, (255, 224, 140), pulse)
+                } else if live {
+                    let pulse = 0.38 + 0.30 * (t * 3.0).sin();
+                    mix(base, (255, 255, 255), pulse)
+                } else if tower.session == selected {
+                    mix(base, GOLD, 0.38)
                 } else {
-                    0.1
-                };
-                mix(base, (255, 255, 255), pulse)
+                    mix(base, (255, 255, 255), 0.18)
+                }
             });
+            // Subdivide tall monochrome blocks into subtle architectural stories
+            // so skyscrapers read with floor rhythm rather than flat slabs.
+            let stories = ((*height / 0.55).floor() as usize).clamp(1, 8);
+            let step = *height / stories as f64;
+            for s in 0..stories {
+                let sy0 = y + s as f64 * step;
+                let sy1 = sy0 + step;
+                let story_c = if stories > 1 && s % 2 == 1 {
+                    mix(base, (8, 12, 22), 0.09)
+                } else {
+                    base
+                };
+                let story_roof = if s + 1 == stories { roof_colour } else { None };
+                floor(
+                    &mut towers,
+                    (tower.x, tower.z),
+                    lay.stretch,
+                    (sy0, sy1),
+                    story_c,
+                    story_roof,
+                );
+            }
+            y += height;
+        }
+        // Subtle glowing rooftop beacon spire on active, stuck or failed towers
+        // when there is vertical headroom inside `ceiling`.
+        if (live || stuck || failed) && y + 0.2 < ceiling {
+            let spire_h = 0.65_f64.min(ceiling - y);
+            let spire_c = if stuck || failed {
+                let p = 0.35 + 0.35 * (t * 4.0).sin();
+                mix(RED, (255, 232, 160), p)
+            } else {
+                let p = 0.4 + 0.35 * (t * 3.0).sin();
+                mix(theme.accent(), (255, 255, 255), p)
+            };
             floor(
                 &mut towers,
                 (tower.x, tower.z),
-                lay.stretch,
-                (y, y + height),
-                base,
-                roof,
+                0.24 * lay.stretch,
+                (y, y + spire_h),
+                spire_c,
+                Some((255, 255, 255)),
             );
-            y += height;
         }
     }
     (ground, towers)
@@ -845,35 +1235,53 @@ fn header(canvas: &mut PixelCanvas, city: &City<'_>, state: &State, demo: bool, 
         .iter()
         .filter(|s| now - s.last < LIVE_SECS)
         .count();
-    canvas.label(1, 0, "SYSTEMSCAPE WORK", (63, 235, 255));
-    let mut col = 19;
+    let pill_bg = state.theme.pill_bg();
+    let mut col = canvas.pill(0, 0, "SYSTEMSCAPE WORK", state.theme.accent(), pill_bg) + 1;
     if let Some(banner) = replay::banner(state) {
-        canvas.label(col, 0, &banner, GOLD);
-        col += banner.chars().count() as i64 + 3;
+        col = canvas.pill(col, 0, &banner, GOLD, pill_bg) + 1;
     }
-    canvas.label(
-        col,
-        0,
-        &format!(
-            "{} (day {}/{}) · {} sessions · {} projects · {} active{}{}",
-            city.day,
-            city.index + 1,
-            city.days.len().max(1),
-            city.sessions.len(),
-            projects.len(),
-            active,
-            // A replay names itself in the banner instead.
-            if state.replay.is_some() {
-                ""
-            } else if state.tour {
-                " · FOLLOWING LIVE"
-            } else {
-                " · MANUAL"
-            },
-            if demo { " · DEMO" } else { "" }
-        ),
-        MUTED,
+    let summary = format!(
+        "{} (day {}/{}) · {} sessions · {} projects · {} active",
+        city.day,
+        city.index + 1,
+        city.days.len().max(1),
+        city.sessions.len(),
+        projects.len(),
+        active,
     );
+    canvas.label(col, 0, &summary, MUTED);
+    col += summary.chars().count() as i64 + 1;
+    if state.replay.is_none() {
+        let (mode_txt, mode_fg) = if state.tour {
+            ("FOLLOWING LIVE", GREEN)
+        } else {
+            ("MANUAL", MUTED)
+        };
+        col = canvas.pill(col, 0, mode_txt, mode_fg, pill_bg) + 1;
+    }
+    if demo {
+        col = canvas.pill(col, 0, "DEMO", GOLD, pill_bg) + 1;
+    }
+    if state.replay.is_none() {
+        for tag in [
+            state.scope.tag(),
+            state.filter.tag(),
+            state.height_mode.tag(),
+        ] {
+            let trimmed = tag.trim_start_matches(" · ");
+            if !trimmed.is_empty() {
+                col = canvas.pill(col, 0, trimmed, GOLD, pill_bg) + 1;
+            }
+        }
+    }
+    if !state.theme.name().is_empty() {
+        col = canvas.pill(col, 0, state.theme.name(), state.theme.accent(), pill_bg) + 1;
+    }
+    if state.searching {
+        canvas.pill(col, 0, &format!("/{}▏", state.search), BRIGHT, (36, 48, 72));
+    } else if !state.search.is_empty() {
+        canvas.pill(col, 0, &format!("/{}", state.search), GOLD, pill_bg);
+    }
 }
 
 /// Sideways sway of the tour camera, in radians either side of `yaw`.
@@ -1019,7 +1427,8 @@ fn render_city(
 ) -> Vec<String> {
     let rows = dims.1 as i64;
     let columns = dims.0 as i64;
-    let mut canvas = PixelCanvas::new(dims.0, dims.1, SKY_TOP, SKY_HORIZON);
+    let (zenith, horizon, fg_fade) = state.theme.sky();
+    let mut canvas = PixelCanvas::new_atmospheric(dims.0, dims.1, zenith, horizon, fg_fade, 0.56);
     let strip = if state.strip {
         (city.sessions.len().min(5) as i64 + 1).min(rows / 3)
     } else {
@@ -1046,10 +1455,29 @@ fn render_city(
         heat::View::Ready(tint) => Some(tint),
         _ => None,
     };
-    let (ground, mut towers) = build_scene(city, &lay, state.selected, state.t, now, tint);
+    let (ground, mut towers) = build_scene(
+        city,
+        &lay,
+        state.selected,
+        state.t,
+        now,
+        tint,
+        state.height_mode,
+        state.theme,
+        tallest,
+    );
     let scene_rows = scene_bottom - scene_top;
-    let (ghost, roads, drawn) =
-        city_links::scene(city, links, &lay, scale, tallest, scene_rows, &mut towers);
+    let (ghost, roads, drawn) = city_links::scene(
+        city,
+        links,
+        &lay,
+        scale,
+        tallest,
+        scene_rows,
+        state.selected,
+        state.t,
+        &mut towers,
+    );
     let mut viewport = viewport;
     for (mesh, wire) in [
         (ground, false),
@@ -1068,6 +1496,37 @@ fn render_city(
         gemini_engine::core::CanDraw::draw_to(&viewport, &mut canvas);
     }
     let at = |point: Vec3D| PixelCanvas::cell_of(project(&viewport, Transform3D::IDENTITY, point));
+    // Subtle wet-floor reflection directly beneath the front edge of the skyline.
+    if !lay.districts.is_empty() {
+        let (_, front_row) = at(Vec3D::new(0.0, 0.0, lay.depth / 2.0 + 0.4));
+        if front_row > scene_top + 2 && front_row + 2 < scene_bottom {
+            let band = ((scene_bottom - front_row) as usize).min(3);
+            canvas.reflect_band(front_row as usize, band, 0.14);
+        }
+    }
+
+    // Cache projected tower bounding rects for mouse click picking.
+    state.hit_towers.clear();
+    for tower in &lay.towers {
+        let h = raw_height(&city.sessions[tower.session]) * scale;
+        let (c0, r0) = at(Vec3D::new(tower.x + lay.stretch, h, tower.z));
+        let (c1, r1) = at(Vec3D::new(tower.x - lay.stretch, 0.0, tower.z));
+        state.hit_towers.push((
+            tower.session,
+            c0.min(c1) - 1,
+            r0.min(r1),
+            c0.max(c1) + 1,
+            r0.max(r1),
+        ));
+    }
+    state.hit_strip = (
+        scene_bottom,
+        if strip > 1 {
+            city.sessions.len().min((strip - 1) as usize)
+        } else {
+            0
+        },
+    );
 
     // Callout tethered to the selected tower, placed first so district names
     // can keep clear of it.
@@ -1075,58 +1534,113 @@ fn render_city(
     if let (Some(top), Some(session)) = (selected_top, city.sessions.get(state.selected)) {
         let (col, row) = at(top);
         let newest = session.newest();
+        let model_part = session
+            .model()
+            .map(|m| format!(" ({m})"))
+            .unwrap_or_default();
+        let tok_part = {
+            let tok = session.total_tokens();
+            if tok > 0 {
+                format!(" · {}", format_tokens(tok))
+            } else {
+                String::new()
+            }
+        };
+        let dur_part = {
+            let dur = session.duration_secs();
+            if dur >= 60.0 {
+                format!(" · {}", age(dur))
+            } else {
+                String::new()
+            }
+        };
         let lines = [
             format!(
-                "{} · {} · {}",
+                "{}{} · {} · {}",
                 session.agent,
+                model_part,
                 district_name(session.project),
                 short(session.id)
             ),
-            format!("{}  {}", Mark::of(newest).name(), tidy(&newest.text)),
             format!(
-                "{} actions · {} prompts · {} errors · {} ago",
+                "{}  {}",
+                Mark::of(newest).name(),
+                compact_action(&tidy(&newest.text))
+            ),
+            format!(
+                "{} actions · {} prompts · {} errors{}{} · {} ago",
                 session.count(|m| !matches!(
                     m,
                     Mark::Prompt | Mark::Failure | Mark::Receipt | Mark::Event
                 )),
                 session.count(|m| m == Mark::Prompt),
                 session.count(|m| m == Mark::Failure),
+                tok_part,
+                dur_part,
                 age(now - session.last)
             ),
         ];
-        let widest = (columns - 6).clamp(10, 64) as usize;
+        let widest = (columns - 6).clamp(10, 68) as usize;
         let lines = lines.map(|line| fit(&line, widest));
-        let longest = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as i64;
-        let col = (col + 2).min(columns - longest - 4).max(0);
-        let row = row.clamp(scene_top, (scene_bottom - 3).max(scene_top));
-        canvas.label(col, row, "╶─┐", GOLD);
-        canvas.label(col + 2, row + 1, "│", GOLD);
-        canvas.label(col + 2, row + 2, "└", GOLD);
+        let energy_line =
+            heat::session_energy(&heat, &session.records).map(|e| fit(&e.short(), widest));
+        let longest = lines
+            .iter()
+            .chain(energy_line.iter())
+            .map(|l| l.chars().count())
+            .max()
+            .unwrap_or(0) as i64;
+        let card_h = 3 + i64::from(energy_line.is_some());
+        let col = (col + 2).min(columns - longest - 6).max(0);
+        let row = row.clamp(scene_top, (scene_bottom - card_h).max(scene_top));
+        let accent_c = state.theme.tint(Mark::of(newest).hue());
+        // Dark translucent backdrop with left colour accent bar for crisp legibility.
+        canvas.tint_rect(col + 3, row, longest + 3, card_h, state.theme.panel(), 0.84);
+        canvas.label(col, row, "╶─", GOLD);
+        for r in 0..card_h {
+            canvas.label(col + 2, row + r, "┃", accent_c);
+        }
         canvas.label(col + 4, row, &lines[0], BRIGHT);
-        canvas.label(col + 4, row + 1, &lines[1], Mark::of(newest).hue());
-        canvas.label(col + 4, row + 2, &lines[2], MUTED);
-        if let Some(energy) = heat::session_energy(&heat, &session.records) {
-            if row + 3 < scene_bottom {
-                canvas.label(col + 4, row + 3, &fit(&energy.short(), widest), MUTED);
+        // Compact 10-cell colour composition micro-bar on the right of line 0 when room allows.
+        let bar_col = col + 5 + lines[0].chars().count() as i64;
+        let bar_len = 10usize;
+        if bar_col + bar_len as i64 <= col + 4 + longest && !session.records.is_empty() {
+            let total = session.records.len();
+            for cell_i in 0..bar_len {
+                let sample_idx = (cell_i * total) / bar_len;
+                let mc = state
+                    .theme
+                    .tint(Mark::of(session.records[sample_idx]).hue());
+                canvas.label(bar_col + cell_i as i64, row, "▪", mc);
             }
         }
-        callout = Some((col, row, longest + 4));
+        canvas.label(col + 4, row + 1, &lines[1], accent_c);
+        canvas.label(col + 4, row + 2, &lines[2], MUTED);
+        if let Some(energy) = energy_line {
+            if row + 3 < scene_bottom {
+                canvas.label(col + 4, row + 3, &energy, MUTED);
+            }
+        }
+        callout = Some((col, row, longest + 6));
     }
 
-    // District names along the front edge. Alternate districts drop a row, so
-    // a name may run on under its neighbour as far as the district after that.
-    // A name the callout covers moves down a row, or is left out.
+    // District names along each district's front edge. Alternate districts drop
+    // a row so a name may run on under its neighbour; any name the callout
+    // covers moves down a row or is left out.
     let covered = |col: i64, row: i64, len: i64| {
-        callout.is_some_and(|(c, r, w)| row >= r && row < r + 3 && col < c + w && col + len > c)
+        callout.is_some_and(|(c, r, w)| row >= r && row < r + 4 && col < c + w && col + len > c)
     };
     let fronts: Vec<(i64, i64)> = lay
         .districts
         .iter()
-        .map(|d| at(Vec3D::new(d.left, 0.0, lay.depth / 2.0 + 1.2)))
+        .map(|d| at(Vec3D::new(d.left, 0.0, d.front + 1.0)))
         .collect();
     for (i, district) in lay.districts.iter().enumerate() {
         let (left, row) = fronts[i];
-        let limit = fronts.get(i + 2).map_or(columns, |next| next.0 - 1);
+        let limit = fronts
+            .get(i + 2)
+            .filter(|next| (next.1 - row).abs() <= 3)
+            .map_or(columns, |next| next.0 - 1);
         let name = fit(&district.name, (limit - left).max(0) as usize);
         let len = name.chars().count() as i64;
         let row = (row + (i % 2) as i64).clamp(scene_top, scene_bottom - 1);
@@ -1152,9 +1666,7 @@ fn render_city(
         (86, 100, 120),
     );
     heat::legend(&mut canvas, &heat, 1, columns);
-    if state.coverage {
-        canvas.label(1, 2, coverage, MUTED);
-    } else if lay.hidden > 0 {
+    if lay.hidden > 0 {
         canvas.label(
             1,
             2,
@@ -1162,33 +1674,37 @@ fn render_city(
             MUTED,
         );
     }
-    if !state.coverage {
-        // The overlay key shares the row, clear of the note on hidden sessions.
-        let from = if lay.hidden > 0 { 44 } else { 0 };
-        city_links::key(&mut canvas, links, &drawn, 2, from, columns);
+    // Always keep the overlay key visible on row 2; show `?` coverage on row 3.
+    let from = if lay.hidden > 0 { 44 } else { 0 };
+    city_links::key(&mut canvas, links, &drawn, 2, from, columns);
+    if state.coverage && scene_bottom > 3 {
+        canvas.tint_rect(0, 3, columns, 1, PANEL, 0.85);
+        canvas.label(1, 3, coverage, MUTED);
     }
     if city.sessions.is_empty() {
-        canvas.label(
-            1,
-            3,
-            "No recorded work found. Waiting for transcript or archive updates.",
-            BRIGHT,
-        );
+        let msg = if !state.search.is_empty() || state.filter != Filter::All {
+            "No matching sessions. Press Esc to clear filter/search."
+        } else {
+            "No recorded work found. Waiting for transcript or archive updates."
+        };
+        canvas.label(1, 4, msg, BRIGHT);
     }
 
     // Strip: the most recent sessions and what each last did.
+    let panel = state.theme.panel();
     if strip > 0 {
-        canvas.fill_rows(scene_bottom as usize, (rows - 1) as usize, PANEL);
+        canvas.fill_rows(scene_bottom as usize, (rows - 1) as usize, panel);
     }
-    canvas.fill_rows(0, 2, PANEL);
-    canvas.fill_rows((rows - 1) as usize, rows as usize, PANEL);
+    canvas.fill_rows(0, 2, panel);
+    canvas.fill_rows((rows - 1) as usize, rows as usize, panel);
     if strip > 0 {
-        canvas.label(1, scene_bottom, "MOST RECENT", GOLD);
+        canvas.hairline(scene_bottom, state.theme.hairline());
+        let after = canvas.pill(0, scene_bottom, "MOST RECENT", GOLD, state.theme.pill_bg());
         canvas.label(
-            14,
+            after + 1,
             scene_bottom,
-            "● record in the last 5 min   ○ idle   ! ended on an error   ↻ stuck",
-            (86, 100, 120),
+            "● record in the last 5 min   ○ idle   ! ended on an error   ↻ stuck ",
+            (96, 114, 136),
         );
         for (i, session) in city.sessions.iter().take((strip - 1) as usize).enumerate() {
             let row = scene_bottom + 1 + i as i64;
@@ -1208,8 +1724,8 @@ fn render_city(
             canvas.label(
                 41,
                 row,
-                &fit(&tidy(&newest.text), room),
-                mix(Mark::of(newest).hue(), BRIGHT, 0.35),
+                &fit(&compact_action(&tidy(&newest.text)), room),
+                mix(state.theme.tint(Mark::of(newest).hue()), BRIGHT, 0.35),
             );
             let ago = age(now - session.last);
             canvas.label(columns - 1 - ago.len() as i64, row, &ago, MUTED);
@@ -1218,7 +1734,10 @@ fn render_city(
     canvas.label(
         1,
         rows - 1,
-        "Space follow/hold · j/k session · Enter or f detail · arrows steer · +/- zoom · [/] day · h strip · ? sources · q quit",
+        &fit(
+            "Space follow · j/k · Enter detail · / search · x filter · t height · z tz · C theme · r replay · [/] day · h strip · ? sources · q quit",
+            (columns - 2).max(1) as usize,
+        ),
         MUTED,
     );
     canvas.rows()
@@ -1300,42 +1819,42 @@ fn render_flat(
         );
     }
     let below = 1 + listed as i64;
-    canvas.label(
-        0,
-        below,
-        &fit(
-            &format!(
-                "── {}/{} · {} · {} · {} records ──",
-                state.selected + 1,
-                city.sessions.len(),
-                session.agent,
-                short(session.id),
-                session.records.len()
-            ),
-            columns,
-        ),
-        GOLD,
+    let sep = format!(
+        "── {}/{} · {} · {} · {} records ──",
+        state.selected + 1,
+        city.sessions.len(),
+        session.agent,
+        short(session.id),
+        session.records.len()
     );
+    canvas.label(0, below, &fit(&sep, columns), GOLD);
+    let mut extra_meta = Vec::new();
+    if let Some(m) = session.model() {
+        extra_meta.push(m.to_owned());
+    }
+    let tok = session.total_tokens();
+    if tok > 0 {
+        extra_meta.push(format_tokens(tok));
+    }
+    let dur = session.duration_secs();
+    if dur >= 60.0 {
+        extra_meta.push(age(dur));
+    }
     if let Some(energy) =
         heat::session_energy(&heat::view(&state.heat, &city.day, now), &session.records)
     {
-        // After the separator above, whose text this repeats only to measure it.
-        let from = 1 + format!(
-            "── {}/{} · {} · {} · {} records ──",
-            state.selected + 1,
-            city.sessions.len(),
-            session.agent,
-            short(session.id),
-            session.records.len()
-        )
-        .chars()
-        .count();
-        canvas.label(
-            from as i64,
-            below,
-            &fit(&energy.long(), columns.saturating_sub(from + 1)),
-            MUTED,
-        );
+        extra_meta.push(energy.long());
+    }
+    if !extra_meta.is_empty() {
+        let from = 1 + sep.chars().count();
+        if from + 2 < columns {
+            canvas.label(
+                from as i64,
+                below,
+                &fit(&extra_meta.join(" · "), columns.saturating_sub(from + 1)),
+                MUTED,
+            );
+        }
     }
 
     // Records of the selected session, newest first.
@@ -1399,7 +1918,7 @@ fn render_flat(
         1,
         rows - 1,
         &fit(
-            "j/k record · Tab session · [/] day · Enter source · ? sources · f 3D · q quit · logged ≠ live",
+            "j/k record · n/N err/commit · Tab session · / search · x filter · [/] day · Enter source · ? sources · f 3D · q quit",
             wide,
         ),
         MUTED,
@@ -1437,7 +1956,7 @@ fn render_sized(
 ) -> Vec<String> {
     // A replay hands everything below the history and `now` of its cut-off.
     let (events, now, fixed) = replay::window(events, state, now);
-    let mut city = city(&events, state);
+    let mut city = city_at(&events, state, now);
     city.fixed = fixed;
     let links = city_links::Links::build(&events, &city, state.links, now);
     let mut rows = if in_list(state, layout) {
@@ -1500,11 +2019,65 @@ enum Action {
     Ignore,
 }
 
+/// Jump to the next (+1) or previous (-1) high-signal record (error, commit or prompt).
+fn jump_signal(state: &mut State, session: &Session<'_>, forward: bool) {
+    let n = session.records.len();
+    if n == 0 {
+        return;
+    }
+    let current = record_index(state, session);
+    let is_signal = |rev_idx: usize| {
+        matches!(
+            Mark::of(session.records[n - 1 - rev_idx]),
+            Mark::Failure | Mark::Receipt | Mark::Prompt
+        )
+    };
+    let found = if forward {
+        ((current + 1)..n)
+            .find(|&i| is_signal(i))
+            .or_else(|| (0..current).find(|&i| is_signal(i)))
+    } else {
+        (0..current)
+            .rev()
+            .find(|&i| is_signal(i))
+            .or_else(|| ((current + 1)..n).rev().find(|&i| is_signal(i)))
+    };
+    if let Some(target) = found {
+        state.record = (target > 0).then(|| session.records[n - 1 - target].key.clone());
+    }
+}
+
 /// Apply one key press to the view state. `in_list` is whether the detail
 /// view is on screen, where `j`/`k` and Enter act on records.
 fn handle_key(state: &mut State, key: KeyEvent, events: &[Event], in_list: bool) -> Action {
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
         return Action::Quit;
+    }
+    if state.searching {
+        match key.code {
+            KeyCode::Esc => {
+                state.search.clear();
+                state.searching = false;
+            }
+            KeyCode::Enter => {
+                state.searching = false;
+            }
+            KeyCode::Backspace => {
+                state.search.pop();
+            }
+            KeyCode::Char(c) if !c.is_control() => {
+                if state.search.chars().count() < 48 {
+                    state.search.push(c);
+                }
+            }
+            _ => return Action::Ignore,
+        }
+        return Action::Redraw;
+    }
+    if key.code == KeyCode::Esc && (!state.search.is_empty() || state.filter != Filter::All) {
+        state.search.clear();
+        state.filter = Filter::All;
+        return Action::Redraw;
     }
     if let Some(action) = replay::handle_key(state, key, events) {
         return action;
@@ -1517,7 +2090,7 @@ fn handle_key(state: &mut State, key: KeyEvent, events: &[Event], in_list: bool)
     }
     if !matches!(
         key.code,
-        KeyCode::Char(' ' | '?' | 'h' | 'q') | KeyCode::Esc
+        KeyCode::Char(' ' | '?' | 'h' | 'q' | 'x' | 'z' | 't' | 'C') | KeyCode::Esc
     ) {
         state.tour = false;
     }
@@ -1548,6 +2121,27 @@ fn handle_key(state: &mut State, key: KeyEvent, events: &[Event], in_list: bool)
     };
     match key.code {
         KeyCode::Char('q') | KeyCode::Esc => return Action::Quit,
+        KeyCode::Char('/') => {
+            state.searching = true;
+            state.tour = false;
+        }
+        KeyCode::Char('x') => state.filter = state.filter.next(),
+        KeyCode::Char('z') => {
+            state.scope = state.scope.next();
+            state.day = None;
+        }
+        KeyCode::Char('t') => state.height_mode = state.height_mode.next(),
+        KeyCode::Char('C') => state.theme = state.theme.next(),
+        KeyCode::Char('n') if in_list => {
+            if let Some(s) = session {
+                jump_signal(state, s, true);
+            }
+        }
+        KeyCode::Char('N') if in_list => {
+            if let Some(s) = session {
+                jump_signal(state, s, false);
+            }
+        }
         KeyCode::Char(' ') => {
             state.tour = !state.tour;
             state.dwell = 0.0;
@@ -1696,6 +2290,8 @@ pub fn run(args: &[String]) -> io::Result<()> {
     let mut sight = crate::Sight::new();
     let mut buffer = crate::FrameBuffer::default();
     let mut frames = FrameClock::new(Instant::now());
+    // Smooth spring targets for interactive camera steering, zoom and reset.
+    let mut cam_target = (state.yaw, state.lift, state.dolly);
     loop {
         if sight.tick() {
             dirty = true;
@@ -1730,17 +2326,39 @@ pub fn run(args: &[String]) -> io::Result<()> {
         // unfocused, it stays current and redraws twice a second.
         let flying = sight.focused() && state.tour && !in_list;
         let playing = sight.focused() && replay::playing(&state);
+        let mut settling = false;
+        let ease = |cur: &mut f64, target: f64, eps: f64| -> bool {
+            let d = target - *cur;
+            if d.abs() <= eps {
+                *cur = target;
+                false
+            } else {
+                *cur += d * 0.28;
+                true
+            }
+        };
         let elapsed = frames.elapsed(Instant::now());
         if visible && elapsed >= Duration::from_millis(FRAME_MS) {
             let dt = if flying { elapsed.as_secs_f64() } else { 0.0 };
             tour_step(&events, &mut state, dt, now);
             replay::advance(&mut state, &events, elapsed.as_secs_f64());
+            settling |= ease(&mut state.yaw, cam_target.0, 0.002);
+            settling |= ease(&mut state.lift, cam_target.1, 0.05);
+            settling |= ease(&mut state.dolly, cam_target.2, 0.003);
             frames.tick(Instant::now());
+        } else {
+            settling = (cam_target.0 - state.yaw).abs() > 0.002
+                || (cam_target.1 - state.lift).abs() > 0.05
+                || (cam_target.2 - state.dolly).abs() > 0.003;
         }
         // A new or resized pane is always drawn once, so it is never blank.
         if buffer.dims != dims
             || visible
-                && (dirty || flying || playing || drawn.elapsed() >= Duration::from_millis(500))
+                && (dirty
+                    || flying
+                    || playing
+                    || settling
+                    || drawn.elapsed() >= Duration::from_millis(500))
         {
             let view = alerts.view_dims(dims);
             let rows = render_sized(&events, &coverage, &mut state, view, dims, demo, now);
@@ -1748,7 +2366,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
             dirty = false;
             drawn = Instant::now();
         }
-        let wait = match (visible, flying || playing) {
+        let wait = match (visible, flying || playing || settling) {
             (false, _) => Duration::from_secs(2),
             (true, true) => Duration::from_millis(FRAME_MS),
             (true, false) => Duration::from_millis(250),
@@ -1774,10 +2392,76 @@ pub fn run(args: &[String]) -> io::Result<()> {
                 dirty = true;
             }
             Input::Key(key) if key.kind != KeyEventKind::Release => {
-                match handle_key(&mut state, key, &events, in_list) {
+                // Capture current smoothed pose, apply key to targets, then restore current pose so easing glides smoothly.
+                let cur = (state.yaw, state.lift, state.dolly);
+                (state.yaw, state.lift, state.dolly) = cam_target;
+                let action = handle_key(&mut state, key, &events, in_list);
+                cam_target = (state.yaw, state.lift, state.dolly);
+                (state.yaw, state.lift, state.dolly) = cur;
+                match action {
                     Action::Quit => return Ok(()),
                     Action::Redraw => dirty = true,
                     Action::Ignore => (),
+                }
+            }
+            Input::Mouse(m) => {
+                let (col, row) = (i64::from(m.column), i64::from(m.row));
+                let banner_offset = (dims.1.saturating_sub(alerts.view_dims(dims).1)) as i64;
+                let view_row = row - banner_offset;
+                match m.kind {
+                    MouseEventKind::ScrollUp => {
+                        if in_list {
+                            let built = city_at(&events, &mut state, now);
+                            if let Some(s) = built.sessions.get(state.selected) {
+                                step_record(&mut state, s, -3);
+                            }
+                        } else {
+                            state.tour = false;
+                            cam_target.2 = (cam_target.2 * 0.9).max(0.4);
+                        }
+                        dirty = true;
+                    }
+                    MouseEventKind::ScrollDown => {
+                        if in_list {
+                            let built = city_at(&events, &mut state, now);
+                            if let Some(s) = built.sessions.get(state.selected) {
+                                step_record(&mut state, s, 3);
+                            }
+                        } else {
+                            state.tour = false;
+                            cam_target.2 = (cam_target.2 * 1.1).min(3.0);
+                        }
+                        dirty = true;
+                    }
+                    MouseEventKind::Down(MouseButton::Left) if !in_list => {
+                        let (strip_top, strip_n) = state.hit_strip;
+                        let clicked = if strip_n > 0
+                            && view_row > strip_top
+                            && view_row <= strip_top + strip_n as i64
+                        {
+                            Some((view_row - strip_top - 1) as usize)
+                        } else {
+                            state
+                                .hit_towers
+                                .iter()
+                                .rev()
+                                .find(|(_, c0, r0, c1, r1)| {
+                                    col >= *c0 && col <= *c1 && view_row >= *r0 && view_row <= *r1
+                                })
+                                .map(|(s, ..)| *s)
+                        };
+                        if let Some(target) = clicked {
+                            state.tour = false;
+                            if target == state.selected {
+                                state.flat = true;
+                            } else {
+                                let built = city_at(&events, &mut state, now);
+                                select(&mut state, &built, target);
+                            }
+                            dirty = true;
+                        }
+                    }
+                    _ => (),
                 }
             }
             _ => (),
@@ -1819,6 +2503,7 @@ mod tests {
             source: "fixture".into(),
             parent: None,
             path: None,
+            ..Event::default()
         }
     }
 
@@ -1920,7 +2605,17 @@ mod tests {
         let total: f64 = floors.iter().map(|(h, _)| h).sum();
         assert!((total - height_cap(&lay)).abs() < 1e-6);
         assert!(floors.iter().any(|(_, mark)| *mark == Mark::Failure));
-        let (ground, towers) = build_scene(&built, &lay, 0, 0.0, 0.0, None);
+        let (ground, towers) = build_scene(
+            &built,
+            &lay,
+            0,
+            0.0,
+            0.0,
+            None,
+            HeightMode::Actions,
+            Theme::Midnight,
+            height_cap(&lay),
+        );
         assert!(ground
             .vertices
             .iter()
@@ -2097,7 +2792,17 @@ mod tests {
         let mut state = State::default();
         let built = city(&events, &mut state);
         let lay = layout(&built, 1.0);
-        let (_, towers) = build_scene(&built, &lay, 0, 0.0, unix_now(), None);
+        let (_, towers) = build_scene(
+            &built,
+            &lay,
+            0,
+            0.0,
+            unix_now(),
+            None,
+            HeightMode::Actions,
+            Theme::Midnight,
+            height_cap(&lay),
+        );
         for eye in [Vec3D::new(0.0, 6.0, 9.0), Vec3D::new(30.0, 20.0, 40.0)] {
             let mut viewport = Viewport::new(
                 Transform3D::look_at_lh(eye, Vec3D::ZERO, Vec3D::NEG_Y),
@@ -2342,5 +3047,118 @@ mod tests {
             let stuck_rows = marked.iter().filter(|l| !l.contains("stuck")).count();
             assert_eq!(stuck_rows, 1, "{dims:?}: only the stuck session is marked");
         }
+    }
+
+    #[test]
+    fn subagent_anchors_to_parent_district_and_many_projects_use_two_row_campus() {
+        // A subagent whose cwd changed to another project still lands in its parent's district.
+        let mut events = vec![
+            event(0, "2026-01-02T10:05:00.000Z", "p1", "tool", "Read a"),
+            event(1, "2026-01-02T10:06:00.000Z", "p1/kid", "tool", "Read b"),
+        ];
+        events[0].project = "/work/alpha".into();
+        events[1].project = "/work/other".into();
+        events[1].parent = Some("p1".into());
+        let built = city(&events, &mut State::default());
+        let lay = layout(&built, 1.0);
+        assert_eq!(lay.districts.len(), 1, "subagent stayed in parent district");
+        assert_eq!(lay.districts[0].name, "alpha");
+
+        // Six projects wrap into two campus rows (front and back z bands).
+        let six: Vec<_> = (0..6)
+            .map(|i| {
+                let mut e = event(
+                    i,
+                    &format!("2026-01-02T10:{i:02}:00.000Z"),
+                    &format!("s{i}"),
+                    "tool",
+                    "Read a",
+                );
+                e.project = format!("/work/p{i}");
+                e
+            })
+            .collect();
+        let built = city(&six, &mut State::default());
+        let lay = layout(&built, 1.0);
+        assert_eq!(lay.districts.len(), 6);
+        assert!(
+            lay.districts[0].front > lay.districts[5].front,
+            "districts wrap into front and back rows"
+        );
+    }
+
+    #[test]
+    fn search_filter_signal_jump_and_coverage_coexist_cleanly() {
+        let events = demo_events();
+        let now = unix_now();
+        let mut state = State::default();
+        // Search filters down to VisionFlow sessions only.
+        assert_eq!(
+            handle_key(
+                &mut state,
+                KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+                &events,
+                false
+            ),
+            Action::Redraw
+        );
+        for c in "VisionFlow".chars() {
+            handle_key(
+                &mut state,
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                &events,
+                false,
+            );
+        }
+        handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &events,
+            false,
+        );
+        let built = city_at(&events, &mut state, now);
+        assert!(!built.sessions.is_empty());
+        assert!(built
+            .sessions
+            .iter()
+            .all(|s| s.project.contains("VisionFlow")));
+        // Esc clears search before quitting.
+        assert_eq!(
+            handle_key(
+                &mut state,
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                &events,
+                false
+            ),
+            Action::Redraw
+        );
+        assert!(state.search.is_empty());
+
+        // Coverage (?) leaves row 2 overlay key intact.
+        state.coverage = true;
+        let text = plain(&render(
+            &events,
+            "Sources: demo | 1 files",
+            &mut state,
+            (165, 35),
+            true,
+            now,
+        ));
+        assert!(text.contains("Sources: demo") && text.contains("delegation 1"));
+
+        // `n` jumps directly to a high-signal record (error/commit/prompt) in detail view.
+        let mut list = State {
+            flat: true,
+            ..State::default()
+        };
+        let built = city_at(&events, &mut list, now);
+        let s = &built.sessions[0];
+        jump_signal(&mut list, s, true);
+        let idx = record_index(&list, s);
+        let rec = s.records[s.records.len() - 1 - idx];
+        assert!(matches!(
+            Mark::of(rec),
+            Mark::Failure | Mark::Receipt | Mark::Prompt
+        ));
     }
 }

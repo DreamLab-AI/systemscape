@@ -21,11 +21,12 @@ named:
 - When a subagent is selected, the detail view adds the line `subagent of claude
   <parent ID>`. When a parent is selected, it adds `started N subagents`.
 
-The layout is unchanged. Within a district the most recent sessions stand at the
-front, so a subagent working alongside its parent already stands next to it,
-usually directly behind. Moving it elsewhere would break that ordering. When
-the subagent is behind its parent, the arc rises over the parent's roof and
-leans back. Turning the camera (Left or Right) shows the whole span.
+Subagents are anchored to their parent's district whenever the parent is drawn,
+even if the subagent changed working directory, so delegation arcs stay compact
+and local instead of spanning across unrelated districts. Arcs connected to the
+selected session glow at full width and colour while background arcs dim. When
+more than four projects are active in a day, districts wrap into a two-row campus
+so far-right districts stay legible.
 
 ## Shared-file roads (`c`)
 

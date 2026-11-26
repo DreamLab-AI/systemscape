@@ -159,21 +159,28 @@ not proof that an agent is running or that a task succeeded.
 |-----|------|-------------|
 | Space | Follow live work / hold | same |
 | `j` / `k` | Next / previous session | Next / previous record |
+| `n` / `N` | | Jump to next / previous error, commit or prompt |
 | Tab / Shift-Tab | Next / previous session | same |
 | Enter | Open the detail view | Toggle source path |
 | `f` | Open the detail view | Back to the city |
 | Page Up / Page Down | | Ten records at a time |
+| `/` | Filter sessions by project, agent, ID, model or text | same |
+| `x` | Cycle filter: all / active only / errors & stuck | same |
+| `t` | Cycle tower height: actions / tokens / duration | |
+| `z` | Cycle time scope: UTC day / local day / last 24h | same |
 | `[` / `]` | Older / newer day | same |
 | Left / Right, Up / Down | Turn, raise or lower the camera | |
 | `+` / `-`, `0` | Zoom, reset the camera | |
+| Mouse | Click tower/strip to select (click again for detail), scroll to zoom | Scroll records |
 | `h` | Show / hide the most-recent strip | |
 | `b` / `c` / `g` | Show / hide delegation arcs, shared-file roads, the ghost skyline | `b` / `c`: the subagent and shared-file lines |
 | `e` | Heat: tint floors by recorded machine load | Machine-wide energy line |
 | `r` | Replay the day shown / back to live | same |
 | Space, `,` / `.`, `<` / `>`, Home / End (replaying) | Play or pause, step one record, slower or faster, first or last record | same |
+| `C` | Cycle colour theme (Midnight / Obsidian / Amber / Frost) | |
 | `!` | Open or close the alert rule list | same |
-| `?` | Show / hide source coverage | same |
-| `q`, Escape, Ctrl-C | Quit and restore the terminal (Escape first leaves a replay) | same |
+| `?` | Show / hide source coverage (row 3; keeps `b`/`c`/`g` key visible) | same |
+| `q`, Escape, Ctrl-C | Quit and restore the terminal (Escape clears search/filter or leaves a replay first) | same |
 
 Any key other than Space, `h` and `?` holds the tour; Space resumes it.
 
@@ -183,8 +190,8 @@ given: `--llama-metrics` makes an HTTP request, `--metrics` listens on a
 socket, and `--record` writes one file. Each transcript is read as an append-only log from a saved offset, so
 a poll costs only the bytes written since the last one. The collector polls
 every two seconds and discovers files every 30 seconds. It reads at most 1 MiB
-per file and 8 MiB per poll, tracks at most 256 files and keeps the newest
-5,000 records, dropping the oldest first.
+per file and 8 MiB per poll, tracks at most 2,048 files and keeps the newest
+25,000 records, dropping the oldest first.
 
 **Background tabs do no work.** In tmux, a view is on screen when its window
 is the current window of an attached session. Off screen, the activity view
@@ -440,12 +447,19 @@ useful for checking the full visual without waiting two hours.
 | Left / Right | Turn (limited, so time stays left to right) |
 | Up / Down | Raise / lower the camera |
 | `+` / `-` | Zoom |
-| `0` | Reset the camera |
+| `0` | Reset the camera and clear scrub / spotlight |
+| `,` / `.` (or `[` / `]`) | Scrub a vertical time-slice crosshair across all ridges |
+| `a` | Toggle auto-range (scale each ridge to its observed window) |
+| `j` / `k` | Spotlight one ridge and dim the others |
+| `w` | Cycle time window (`2h` live, or `6h` / `24h` / `7d` from `--record`) |
 | `f` | Switch between sparklines and 3D |
 | Tab / Shift-Tab, `1`–`9` | Next / previous machine, or machine *n* (with a hosts file) |
+| `v` | Multi-host side-by-side comparison view (with a hosts file) |
+| Mouse | Click host pill to switch host, click ridge label to spotlight, scroll to zoom |
 | `m` | Show / hide activity marks on the time axis |
+| `C` | Cycle colour theme (Midnight / Obsidian / Amber / Frost) |
 | `!` | Open or close the alert rule list |
-| `q`, Escape, Ctrl-C | Quit and restore the terminal |
+| `q`, Escape, Ctrl-C | Quit and restore the terminal (Escape first clears scrub / spotlight / compare) |
 
 ## tmux integration
 

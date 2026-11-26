@@ -2,7 +2,7 @@
 //! text or JSON) and `--status` (one short line for a status bar), plus what
 //! they share with the MCP server and the metrics endpoint: the history
 //! source flags, one-poll sensor readings and opt-in commit verification.
-use crate::activity_data::{clean, demo_events, Collector, Event};
+use crate::activity_data::{clean, demo_events, format_tokens, Collector, Event};
 use crate::insight::{self, Digest};
 use crate::telemetry::{poll_sensors, Gpu, RateState, Snapshot};
 use serde::Serialize;
@@ -347,8 +347,14 @@ pub(crate) fn summary_text(digest: &Digest, coverage: &str) -> Vec<String> {
         ));
         for session in project.sessions.iter().take(SESSIONS_SHOWN) {
             let sc = &session.counts;
+            let meta = match (&session.model, session.tokens) {
+                (Some(m), Some(tok)) => format!("  {} {}", fit(m, 14), format_tokens(tok)),
+                (Some(m), None) => format!("  {}", fit(m, 14)),
+                (None, Some(tok)) => format!("  {}", format_tokens(tok)),
+                (None, None) => String::new(),
+            };
             out.push(format!(
-                "  {:<14} {:<22} {}–{} {:>4}p {:>4}t {:>3}e {:>3}✗ {:>2}c{}",
+                "  {:<14} {:<22} {}–{} {:>4}p {:>4}t {:>3}e {:>3}✗ {:>2}c{}{}",
                 fit(&session.agent, 14),
                 fit(&session.session, 22),
                 clock(&session.first),
@@ -358,6 +364,7 @@ pub(crate) fn summary_text(digest: &Digest, coverage: &str) -> Vec<String> {
                 sc.edits,
                 sc.failures,
                 sc.commits,
+                meta,
                 if session.stuck.is_some() {
                     "  STUCK"
                 } else {

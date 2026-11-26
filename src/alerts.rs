@@ -1807,6 +1807,7 @@ mod tests {
             source: "test".into(),
             parent: None,
             path: None,
+            ..Event::default()
         }
     }
 
