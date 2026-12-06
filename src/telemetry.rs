@@ -1887,6 +1887,8 @@ pub struct Options {
     pub demo: bool,
     /// An explicit hosts file; otherwise the default path is used if present.
     pub hosts: Option<std::path::PathBuf>,
+    /// A Stratum federation telemetry directory (`*.json` probe feeds per peer).
+    pub federation_dir: Option<std::path::PathBuf>,
     /// Container and model-server sources, each opt-in by flag.
     pub(crate) extras: sensors::Extras,
     /// An explicit alerts file; otherwise the default path is used if present.
@@ -2126,8 +2128,11 @@ impl HostBar<'_> {
 }
 
 pub fn run(options: Options) -> std::io::Result<()> {
+    let start_compare = options.federation_dir.is_some();
     let federation: Option<Federation> = if options.demo {
         None // the demo is synthetic and never connects anywhere
+    } else if let Some(ref dir) = options.federation_dir {
+        Some(hosts::load_federation_dir(dir).map_err(std::io::Error::other)?)
     } else {
         hosts::load(options.hosts.as_deref()).map_err(std::io::Error::other)?
     };
@@ -2236,7 +2241,7 @@ pub fn run(options: Options) -> std::io::Result<()> {
     let mut camera = Camera::default();
     let mut cam_target = (0.0_f64, 0.0_f64, 1.0_f64); // (yaw, lift, dolly) for smooth spring easing
     let mut flat = false;
-    let mut compare = false;
+    let mut compare = start_compare && federated;
     let mut opts = ViewOpts::default();
     let mut cached_history: Option<(Instant, record::History)> = None;
     let mut ridge_rows: Vec<(usize, i64)> = Vec::new();

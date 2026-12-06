@@ -101,6 +101,55 @@ pub(crate) fn default_path() -> Option<PathBuf> {
     Some(base.join("systemscape").join("hosts.toml"))
 }
 
+/// Load a Stratum federation telemetry directory: every `*.json` file in `dir`
+/// represents one federated node (named after the file stem) whose latest
+/// versioned probe [`Frame`] is written atomically by the host's federation
+/// telemetry bridge. Works inside `network_mode: none` workspace containers
+/// without SSH. If the directory has no `*.json` files yet, falls back to the
+/// local machine so the view still opens cleanly.
+pub(crate) fn load_federation_dir(dir: &Path) -> Result<Federation, String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("cannot read federation telemetry dir {}: {e}", dir.display()))?;
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            let name: String = stem.chars().take(16).collect();
+            if check_name(&name).is_ok() {
+                files.push((name, path));
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    if files.is_empty() {
+        return Ok(Federation {
+            local: Some(local_hostname()),
+            hosts: Vec::new(),
+        });
+    }
+    let hosts = files
+        .into_iter()
+        .map(|(name, path)| {
+            let path_str = path.to_string_lossy().into_owned();
+            Host {
+                name,
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "while :; do [ -f \"$1\" ] && cat \"$1\" && printf '\\n'; sleep 2; done".into(),
+                    "_".into(),
+                    path_str,
+                ],
+                interval: Duration::from_secs(2),
+            }
+        })
+        .collect();
+    Ok(Federation { local: None, hosts })
+}
+
 /// Load the hosts file. An explicit path must exist; a missing default file
 /// means "this machine only", exactly as before hosts files existed.
 pub(crate) fn load(explicit: Option<&Path>) -> Result<Option<Federation>, String> {

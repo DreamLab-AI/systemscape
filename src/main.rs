@@ -195,6 +195,7 @@ enum TelemetryMode {
     View {
         demo: bool,
         hosts: Option<std::path::PathBuf>,
+        federation_dir: Option<std::path::PathBuf>,
         extras: sensors::Extras,
         alerts: Option<std::path::PathBuf>,
     },
@@ -206,7 +207,8 @@ enum TelemetryMode {
 
 /// Parse the telemetry options (everything except `--activity` runs).
 fn telemetry_mode(args: &[String]) -> Result<TelemetryMode, String> {
-    let (mut demo, mut probe, mut hosts, mut alerts) = (false, false, None, None);
+    let (mut demo, mut probe, mut hosts, mut federation_dir, mut alerts) =
+        (false, false, None, None, None);
     let (mut interval, mut gpu_interval) = (None, None);
     let mut extras = sensors::Extras::default();
     let mut rest = args.iter().skip(1);
@@ -223,6 +225,10 @@ fn telemetry_mode(args: &[String]) -> Result<TelemetryMode, String> {
             "--hosts" => {
                 let path = rest.next().ok_or("--hosts needs a file path")?;
                 hosts = Some(std::path::PathBuf::from(path));
+            }
+            "--federation" => {
+                let path = rest.next().ok_or("--federation needs a directory path")?;
+                federation_dir = Some(std::path::PathBuf::from(path));
             }
             "--alerts" => alerts = Some(rest.next().ok_or("--alerts needs a file path")?.into()),
             "--interval" => interval = Some(seconds(arg, rest.next())?),
@@ -251,8 +257,8 @@ fn telemetry_mode(args: &[String]) -> Result<TelemetryMode, String> {
             "--interval and --gpu-interval apply to --probe; set a host's in its hosts file".into(),
         );
     }
-    if demo && hosts.is_some() {
-        return Err("--demo is synthetic and cannot be combined with --hosts".into());
+    if demo && (hosts.is_some() || federation_dir.is_some()) {
+        return Err("--demo is synthetic and cannot be combined with --hosts or --federation".into());
     }
     if demo && extras != sensors::Extras::default() {
         return Err("--demo is synthetic and runs neither docker nor network requests".into());
@@ -260,6 +266,7 @@ fn telemetry_mode(args: &[String]) -> Result<TelemetryMode, String> {
     Ok(TelemetryMode::View {
         demo,
         hosts,
+        federation_dir,
         extras,
         alerts,
     })
@@ -375,11 +382,13 @@ fn main() {
         Ok(TelemetryMode::View {
             demo,
             hosts,
+            federation_dir,
             extras,
             alerts,
         }) => telemetry::run(telemetry::Options {
             demo,
             hosts,
+            federation_dir,
             extras,
             alerts,
             join,
@@ -426,6 +435,7 @@ mod tests {
             Ok(TelemetryMode::View {
                 demo: false,
                 hosts: None,
+                federation_dir: None,
                 extras: Default::default(),
                 alerts: None,
             })
@@ -435,6 +445,17 @@ mod tests {
             Ok(TelemetryMode::View {
                 demo: false,
                 hosts: Some("/etc/h.toml".into()),
+                federation_dir: None,
+                extras: Default::default(),
+                alerts: None,
+            })
+        );
+        assert_eq!(
+            mode(&argv("--federation /run/telemetry")),
+            Ok(TelemetryMode::View {
+                demo: false,
+                hosts: None,
+                federation_dir: Some("/run/telemetry".into()),
                 extras: Default::default(),
                 alerts: None,
             })
@@ -444,6 +465,7 @@ mod tests {
             Ok(TelemetryMode::View {
                 demo: false,
                 hosts: None,
+                federation_dir: None,
                 extras: Default::default(),
                 alerts: Some("/etc/a.toml".into()),
             })
@@ -496,6 +518,7 @@ mod tests {
             Ok(TelemetryMode::View {
                 demo: false,
                 hosts: Some("h.toml".into()),
+                federation_dir: None,
                 extras: sensors::Extras {
                     containers: true,
                     llama: Some(url),
