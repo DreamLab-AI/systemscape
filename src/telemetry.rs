@@ -6,7 +6,7 @@
 //! utilisation, VRAM). The camera sways and bobs but never orbits, so older is
 //! always left and NOW is always right.
 use crate::activity::{clip_scene, project};
-use crate::hosts::{self, Federation, Link, Remote, Report};
+use crate::hosts::{self, Federation, FileRead, Link, Remote, Report};
 use crate::pixels::{mix, PixelCanvas, Rgb, Theme};
 use crate::sensors::{self, GpuApp, Reading};
 use crate::{
@@ -1740,6 +1740,20 @@ fn format_scrub_offset(back: usize, slot_secs: f64) -> String {
     }
 }
 
+/// A recorded slot's reading for one channel. A row records five readings:
+/// whole-system power, CPU load, memory and the hottest and busiest card,
+/// which are drawn on the first card's ridges.
+fn recorded(ch: &Channel, row: &record::Row) -> Option<f64> {
+    match (ch.kind, ch.gpu) {
+        (Kind::Power, None) => row.power_w,
+        (Kind::Load, None) => row.cpu_pct,
+        (Kind::Mem, None) => row.mem_pct,
+        (Kind::GpuTemp, Some(0)) => row.gpu_temp,
+        (Kind::GpuUtil, Some(0)) => row.gpu_util,
+        _ => None,
+    }
+}
+
 /// Pre-fill the local channels' 2h history from `telemetry.jsonl` on start-up
 /// so restarting `systemscape --record` never begins with an empty skyline.
 fn warm_start_from_history(channels: &mut [Channel], history: &record::History, now: f64) {
@@ -1752,18 +1766,39 @@ fn warm_start_from_history(channels: &mut [Channel], history: &record::History, 
         let slot_mid = slot_start + SLOT_SECS * 0.5;
         let row = history.at(slot_mid);
         for ch in channels.iter_mut() {
-            let v = row.and_then(|r| match (ch.kind, ch.gpu) {
-                (Kind::Power, None) => r.power_w,
-                (Kind::Load, None) => r.cpu_pct,
-                (Kind::Mem, None) => r.mem_pct,
-                (Kind::GpuTemp, Some(0)) => r.gpu_temp,
-                (Kind::GpuUtil, Some(0)) => r.gpu_util,
-                _ => None,
-            });
+            let v = row.and_then(|r| recorded(ch, r));
             if ch.history.len() == HISTORY {
                 ch.history.pop_front();
             }
             ch.history.push_back(v.unwrap_or(f64::NAN));
+        }
+    }
+}
+
+/// Fill the gaps in a federated host's ridges from its recorded slots.
+///
+/// The host's telemetry daemon writes the slots it has caught up on, so a
+/// view opened after nobody was watching still draws the last two hours.
+/// Only empty slots are filled: a peak this view saw itself is kept.
+/// `slot_end` is the unix time at which the view's open slot started, which
+/// is where the newest committed slot ends.
+fn backfill_from_history(channels: &mut [Channel], history: &record::History, slot_end: f64) {
+    if history.rows.is_empty() {
+        return;
+    }
+    for ch in channels.iter_mut() {
+        while ch.history.len() < HISTORY {
+            ch.history.push_front(f64::NAN);
+        }
+        let len = ch.history.len();
+        for k in 0..len {
+            if !ch.history[k].is_nan() {
+                continue;
+            }
+            let mid = slot_end - (len - k) as f64 * SLOT_SECS + SLOT_SECS * 0.5;
+            if let Some(v) = history.at(mid).and_then(|r| recorded(ch, r)) {
+                ch.history[k] = v;
+            }
         }
     }
 }
@@ -1944,6 +1979,9 @@ enum Feed {
     /// This machine's sensor thread.
     Local,
     Remote(Remote),
+    /// A frame file in a Stratum federation telemetry directory, read only
+    /// while the view is on screen.
+    File(hosts::FileFeed),
 }
 
 /// One machine on screen or in the background: its ridges and its link.
@@ -1960,7 +1998,7 @@ impl Source {
     fn new(name: String, feed: Feed, cards: usize) -> Self {
         let link = match feed {
             Feed::Local => Link::Live,
-            Feed::Remote(_) => Link::Connecting,
+            Feed::Remote(_) | Feed::File(_) => Link::Connecting,
         };
         Self {
             name,
@@ -2007,6 +2045,67 @@ impl Source {
                     self.silence();
                 }
             }
+        }
+        changed
+    }
+
+    /// Change the link; a link that is not live clears the current readings.
+    fn set_link(&mut self, link: Link) -> bool {
+        if self.link == link {
+            return false;
+        }
+        self.link = link;
+        if self.link != Link::Live {
+            self.silence();
+        }
+        true
+    }
+
+    /// The view is back on screen: look at a frame file straight away.
+    fn wake(&mut self) {
+        if let Feed::File(feed) = &mut self.feed {
+            feed.wake();
+        }
+    }
+
+    /// Look at a file host's frame and history, at most every
+    /// [`hosts::FILE_POLL`]. Call only while the view is on screen: the
+    /// host's daemon counts each read of the frame file as someone watching.
+    /// Returns whether anything changed.
+    fn poll_file(&mut self, now: Instant, slot_end: f64) -> bool {
+        let Feed::File(feed) = &mut self.feed else {
+            return false;
+        };
+        let read = feed.read(now);
+        if matches!(read, FileRead::NotDue) {
+            return false;
+        }
+        let cards_before = self.channels.len();
+        let mut changed = match read {
+            FileRead::NotDue => false,
+            FileRead::Frame { snapshot, age } if age <= hosts::FILE_STALE => {
+                self.apply(*snapshot);
+                true
+            }
+            // An old frame still says how many cards to draw.
+            FileRead::Frame { snapshot, .. } => {
+                ensure_cards(&mut self.channels, snapshot.gpus.len());
+                self.set_link(Link::Stale)
+            }
+            FileRead::Unchanged { age } if age > hosts::FILE_STALE => self.set_link(Link::Stale),
+            FileRead::Unchanged { .. } => false,
+            FileRead::Missing => self.set_link(Link::Connecting),
+            FileRead::Failed(why) => self.set_link(Link::Down(why)),
+        };
+        let Feed::File(feed) = &mut self.feed else {
+            return changed;
+        };
+        if self.channels.len() != cards_before {
+            feed.forget_history(); // new card ridges start empty: fill them too
+        }
+        if let Some(history) = feed.history_if_changed() {
+            backfill_from_history(&mut self.channels, &history, slot_end);
+            changed = true;
         }
         changed
     }
@@ -2129,10 +2228,16 @@ impl HostBar<'_> {
 
 pub fn run(options: Options) -> std::io::Result<()> {
     let start_compare = options.federation_dir.is_some();
+    let mut files: Vec<hosts::FileHost> = Vec::new();
     let federation: Option<Federation> = if options.demo {
         None // the demo is synthetic and never connects anywhere
     } else if let Some(ref dir) = options.federation_dir {
-        Some(hosts::load_federation_dir(dir).map_err(std::io::Error::other)?)
+        files = hosts::load_federation_dir(dir).map_err(std::io::Error::other)?;
+        // An empty directory shows this machine alone, as with no hosts file.
+        (!files.is_empty()).then(|| Federation {
+            local: None,
+            hosts: Vec::new(),
+        })
     } else {
         hosts::load(options.hosts.as_deref()).map_err(std::io::Error::other)?
     };
@@ -2145,12 +2250,13 @@ pub fn run(options: Options) -> std::io::Result<()> {
     // Alert rules are checked against the host names before anything starts.
     let names: Vec<(String, bool)> = (local_name.iter().map(|n| (n.clone(), false)))
         .chain(remotes.iter().map(|h| (h.name.clone(), true)))
+        .chain(files.iter().map(|h| (h.name.clone(), true)))
         .collect();
     let mut alerts = crate::alerts::Alerts::telemetry(
         options.alerts.as_deref(),
         options.demo,
         &names,
-        !remotes.is_empty() || local_name.is_none(),
+        !remotes.is_empty() || !files.is_empty() || local_name.is_none(),
     )
     .map_err(std::io::Error::other)?;
 
@@ -2231,6 +2337,11 @@ pub fn run(options: Options) -> std::io::Result<()> {
             .into_iter()
             .map(|host| Source::new(host.name.clone(), Feed::Remote(Remote::spawn(host)), 0)),
     );
+    sources.extend(
+        files
+            .into_iter()
+            .map(|host| Source::new(host.name.clone(), Feed::File(hosts::FileFeed::new(host)), 0)),
+    );
     let local = sources.iter().position(|s| matches!(s.feed, Feed::Local));
     let federated = sources.len() > 1 || local.is_none();
     let mut selected = 0usize;
@@ -2279,6 +2390,19 @@ pub fn run(options: Options) -> std::io::Result<()> {
         }
         let back = sight.tick();
         let visible = sight.visible();
+        // Frame files are read only on screen: a read is the demand signal
+        // that keeps the federation sending this host's frames.
+        if visible {
+            let now = Instant::now();
+            let slot_end = join::unix_now() - slot_started.elapsed().as_secs_f64();
+            for (i, source) in sources.iter_mut().enumerate() {
+                if back {
+                    source.wake();
+                }
+                let changed = source.poll_file(now, slot_end);
+                dirty |= changed && (i == selected || federated);
+            }
+        }
         if back || visible != on_screen.load(std::sync::atomic::Ordering::Relaxed) {
             on_screen.store(visible, std::sync::atomic::Ordering::Relaxed);
             if visible {
@@ -2290,7 +2414,8 @@ pub fn run(options: Options) -> std::io::Result<()> {
         if alerts.due() {
             let readings = sources.iter().map(|s| crate::alerts::HostReading {
                 name: s.name.clone(),
-                remote_live: matches!(s.feed, Feed::Remote(_)).then_some(s.link == Link::Live),
+                remote_live: matches!(s.feed, Feed::Remote(_) | Feed::File(_))
+                    .then_some(s.link == Link::Live),
                 readings: s.channels.iter().map(|c| (c.label(), c.now)).collect(),
             });
             dirty |= alerts.observe_telemetry(readings.collect(), visible) && visible;
@@ -3334,6 +3459,21 @@ mod tests {
         warm_start_from_history(&mut cold, &hist, now);
         let pwr = cold.iter().find(|c| c.kind == Kind::Power).unwrap();
         assert!(pwr.history.iter().any(|v| v.is_finite()));
+        // A federated host's gaps fill from its rows; its own peaks stay.
+        let mut seen = channels_for(1);
+        for ch in seen.iter_mut() {
+            ch.history.extend(std::iter::repeat_n(f64::NAN, 10));
+            ch.history[9] = 7.0;
+        }
+        backfill_from_history(&mut seen, &hist, now);
+        let pwr = seen.iter().find(|c| c.kind == Kind::Power).unwrap();
+        assert_eq!(pwr.history.len(), HISTORY, "padded to the full window");
+        assert_eq!(pwr.history[HISTORY - 1], 7.0, "a slot the view saw is kept");
+        assert_eq!(
+            pwr.history[HISTORY - 2],
+            300.0 + 118.0,
+            "a gap takes the row's mean power"
+        );
         let w24 = channels_for_window(&hist, Window::Hours24, now);
         assert!(w24.iter().any(Channel::has_data));
 

@@ -101,53 +101,164 @@ pub(crate) fn default_path() -> Option<PathBuf> {
     Some(base.join("systemscape").join("hosts.toml"))
 }
 
-/// Load a Stratum federation telemetry directory: every `*.json` file in `dir`
-/// represents one federated node (named after the file stem) whose latest
-/// versioned probe [`Frame`] is written atomically by the host's federation
-/// telemetry bridge. Works inside `network_mode: none` workspace containers
-/// without SSH. If the directory has no `*.json` files yet, falls back to the
-/// local machine so the view still opens cleanly.
-pub(crate) fn load_federation_dir(dir: &Path) -> Result<Federation, String> {
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| format!("cannot read federation telemetry dir {}: {e}", dir.display()))?;
-    let mut files: Vec<(String, PathBuf)> = Vec::new();
+/// One federated node in a telemetry directory: `<name>.json` holds its
+/// latest probe [`Frame`], `<name>.history.jsonl` its recorded slots.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FileHost {
+    pub name: String,
+    pub frame: PathBuf,
+    pub history: PathBuf,
+}
+
+/// Load a Stratum federation telemetry directory: every `<name>.json` file in
+/// `dir` is one federated node, kept fresh by the host's telemetry daemon.
+/// Works inside `network_mode: none` workspace containers without SSH. An
+/// empty directory gives no hosts, and the caller shows this machine instead.
+///
+/// The daemon treats a read of `<name>.json` as someone watching `<name>`, so
+/// the files are read only while the view is on screen ([`FileFeed`]).
+pub(crate) fn load_federation_dir(dir: &Path) -> Result<Vec<FileHost>, String> {
+    let entries = std::fs::read_dir(dir).map_err(|e| {
+        format!(
+            "cannot read federation telemetry dir {}: {e}",
+            dir.display()
+        )
+    })?;
+    let mut hosts: Vec<FileHost> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-            let name: String = stem.chars().take(16).collect();
-            if check_name(&name).is_ok() {
-                files.push((name, path));
-            }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        // Dot files are the daemon's half-written temporaries.
+        if stem.starts_with('.') || check_name(stem).is_err() {
+            continue;
         }
-    }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-    if files.is_empty() {
-        return Ok(Federation {
-            local: Some(local_hostname()),
-            hosts: Vec::new(),
+        hosts.push(FileHost {
+            name: stem.to_string(),
+            history: dir.join(format!("{stem}.history.jsonl")),
+            frame: path,
         });
     }
-    let hosts = files
-        .into_iter()
-        .map(|(name, path)| {
-            let path_str = path.to_string_lossy().into_owned();
-            Host {
-                name,
-                argv: vec![
-                    "/bin/sh".into(),
-                    "-c".into(),
-                    "while :; do [ -f \"$1\" ] && cat \"$1\" && printf '\\n'; sleep 2; done".into(),
-                    "_".into(),
-                    path_str,
-                ],
-                interval: Duration::from_secs(2),
-            }
-        })
-        .collect();
-    Ok(Federation { local: None, hosts })
+    hosts.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(hosts)
+}
+
+/// How often an on-screen view re-reads a host's frame file.
+pub(crate) const FILE_POLL: Duration = Duration::from_secs(2);
+/// A frame file older than this is not a current reading. Peers send a frame
+/// every 150 s while someone watches, so this allows one late frame and a
+/// slow relay.
+pub(crate) const FILE_STALE: Duration = Duration::from_secs(360);
+
+/// What one look at a frame file found.
+#[derive(Debug)]
+pub(crate) enum FileRead {
+    /// Less than [`FILE_POLL`] since the last look: nothing was touched.
+    NotDue,
+    /// The file has not changed since the last read; it was written `age` ago.
+    Unchanged { age: Duration },
+    /// A new frame, written `age` ago.
+    Frame {
+        snapshot: Box<Snapshot>,
+        age: Duration,
+    },
+    /// No file yet: the daemon has not received a frame from this host.
+    Missing,
+    /// The file is there but holds no usable frame.
+    Failed(String),
+}
+
+/// A host read from files rather than from a probe process. Nothing runs in
+/// the background: the view calls [`FileFeed::read`] while it is on screen.
+pub(crate) struct FileFeed {
+    host: FileHost,
+    read_at: Option<std::time::Instant>,
+    frame_mtime: Option<std::time::SystemTime>,
+    history_mtime: Option<std::time::SystemTime>,
+}
+
+impl FileFeed {
+    pub(crate) fn new(host: FileHost) -> Self {
+        Self {
+            host,
+            read_at: None,
+            frame_mtime: None,
+            history_mtime: None,
+        }
+    }
+
+    /// Make the next [`FileFeed::read`] look straight away (the view is back).
+    pub(crate) fn wake(&mut self) {
+        self.read_at = None;
+    }
+
+    /// Look at the frame file if [`FILE_POLL`] has passed since the last look.
+    ///
+    /// Every look opens the file, even when nothing has changed: the open is
+    /// the signal the host's daemon counts as someone watching (a `stat`
+    /// would not reach its inotify watch). The contents are parsed only when
+    /// the modification time has moved.
+    pub(crate) fn read(&mut self, now: std::time::Instant) -> FileRead {
+        if self
+            .read_at
+            .is_some_and(|at| now.duration_since(at) < FILE_POLL)
+        {
+            return FileRead::NotDue;
+        }
+        self.read_at = Some(now);
+        let file = match std::fs::File::open(&self.host.frame) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FileRead::Missing,
+            Err(e) => return FileRead::Failed(tidy(&e.to_string())),
+        };
+        let mtime = match file.metadata().and_then(|m| m.modified()) {
+            Ok(mtime) => mtime,
+            Err(e) => return FileRead::Failed(tidy(&e.to_string())),
+        };
+        let age = std::time::SystemTime::now()
+            .duration_since(mtime)
+            .unwrap_or_default();
+        if self.frame_mtime == Some(mtime) {
+            return FileRead::Unchanged { age };
+        }
+        let mut text = String::new();
+        if let Err(e) = file.take(MAX_LINE).read_to_string(&mut text) {
+            return FileRead::Failed(tidy(&e.to_string()));
+        }
+        self.frame_mtime = Some(mtime);
+        match read_frame(&text) {
+            Ok(Some(snapshot)) => FileRead::Frame {
+                snapshot: Box::new(snapshot),
+                age,
+            },
+            Ok(None) => FileRead::Failed("frame file holds no probe frame".into()),
+            Err(why) => FileRead::Failed(why),
+        }
+    }
+
+    /// Make the next [`FileFeed::history_if_changed`] load the file again.
+    pub(crate) fn forget_history(&mut self) {
+        self.history_mtime = None;
+    }
+
+    /// The history file's rows, when it has changed since the last call.
+    pub(crate) fn history_if_changed(&mut self) -> Option<crate::telemetry::record::History> {
+        let mtime = std::fs::metadata(&self.host.history)
+            .and_then(|m| m.modified())
+            .ok()?;
+        if self.history_mtime == Some(mtime) {
+            return None;
+        }
+        self.history_mtime = Some(mtime);
+        match crate::telemetry::record::load(Some(&self.host.history)) {
+            crate::telemetry::record::Loaded::Read(history) => Some(history),
+            _ => None,
+        }
+    }
 }
 
 /// Load the hosts file. An explicit path must exist; a missing default file
@@ -914,5 +1025,142 @@ mod tests {
         );
         std::thread::sleep(Duration::from_millis(3500));
         assert!(!marker.exists(), "the probe outlived its Remote");
+    }
+
+    /// A fresh scratch directory for one test.
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("systemscape-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn frame_text() -> String {
+        serde_json::to_string(&Frame {
+            v: PROBE_VERSION,
+            snapshot: Snapshot::default(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_federation_dir_lists_frame_files_only() {
+        let dir = scratch("fed-list");
+        for name in [
+            "vps.json",
+            "hp.json",
+            ".hp.json.tmp.7",
+            "hp.history.jsonl",
+            "notes.txt",
+        ] {
+            std::fs::write(dir.join(name), "{}").unwrap();
+        }
+        std::fs::write(dir.join("this name is far too long.json"), "{}").unwrap();
+        let hosts = load_federation_dir(&dir).unwrap();
+        let names: Vec<&str> = hosts.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["hp", "vps"],
+            "sorted, no temporaries, histories or bad names"
+        );
+        assert_eq!(hosts[0].history, dir.join("hp.history.jsonl"));
+        let empty = scratch("fed-empty");
+        assert!(load_federation_dir(&empty).unwrap().is_empty());
+        assert!(load_federation_dir(&dir.join("absent")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(empty);
+    }
+
+    #[test]
+    fn a_file_feed_reads_at_most_every_poll_and_reports_age() {
+        let dir = scratch("fed-feed");
+        let host = FileHost {
+            name: "hp".into(),
+            frame: dir.join("hp.json"),
+            history: dir.join("hp.history.jsonl"),
+        };
+        let mut feed = FileFeed::new(host.clone());
+        let t0 = std::time::Instant::now();
+        assert!(matches!(feed.read(t0), FileRead::Missing));
+        assert!(
+            matches!(feed.read(t0), FileRead::NotDue),
+            "polled within FILE_POLL"
+        );
+
+        std::fs::write(&host.frame, frame_text()).unwrap();
+        let t1 = t0 + FILE_POLL;
+        match feed.read(t1) {
+            FileRead::Frame { age, .. } => assert!(age < Duration::from_secs(5)),
+            other => panic!("expected a frame, got {other:?}"),
+        }
+        let t2 = t1 + FILE_POLL;
+        assert!(
+            matches!(feed.read(t2), FileRead::Unchanged { .. }),
+            "same mtime, not re-read"
+        );
+
+        // An old file is reported with its age, so the view can call it stale.
+        let old = std::time::SystemTime::now() - Duration::from_secs(600);
+        std::fs::File::options()
+            .write(true)
+            .open(&host.frame)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        match feed.read(t2 + FILE_POLL) {
+            FileRead::Frame { age, .. } => assert!(age > FILE_STALE),
+            other => panic!("expected the aged frame, got {other:?}"),
+        }
+        feed.wake();
+        assert!(
+            matches!(feed.read(t2 + FILE_POLL), FileRead::Unchanged { age } if age > FILE_STALE)
+        );
+
+        // Each due look opens the file even when nothing changed: an
+        // unreadable file fails although its mtime has not moved. (Root
+        // reads it anyway, so the check is skipped there.)
+        use std::os::unix::fs::PermissionsExt;
+        let perms =
+            |mode| std::fs::set_permissions(&host.frame, std::fs::Permissions::from_mode(mode));
+        perms(0o000).unwrap();
+        if std::fs::File::open(&host.frame).is_err() {
+            feed.wake();
+            assert!(
+                matches!(feed.read(t2 + FILE_POLL), FileRead::Failed(_)),
+                "an unchanged file is still opened: the open is the demand signal"
+            );
+        }
+        perms(0o644).unwrap();
+
+        std::fs::write(&host.frame, "not json").unwrap();
+        feed.wake();
+        assert!(matches!(feed.read(t2 + FILE_POLL * 2), FileRead::Failed(_)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_feed_loads_history_only_when_it_changes() {
+        let dir = scratch("fed-hist");
+        let host = FileHost {
+            name: "hp".into(),
+            frame: dir.join("hp.json"),
+            history: dir.join("hp.history.jsonl"),
+        };
+        let mut feed = FileFeed::new(host.clone());
+        assert!(feed.history_if_changed().is_none(), "no file yet");
+        std::fs::write(
+            &host.history,
+            "{\"v\":1,\"t\":1795000050,\"secs\":150,\"n\":30,\"cpu_pct\":12.0}\n",
+        )
+        .unwrap();
+        let history = feed.history_if_changed().expect("first load");
+        assert_eq!(history.rows.len(), 1);
+        assert!(feed.history_if_changed().is_none(), "unchanged");
+        feed.forget_history();
+        assert!(
+            feed.history_if_changed().is_some(),
+            "forgotten, so loaded again"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

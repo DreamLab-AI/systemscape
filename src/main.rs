@@ -258,7 +258,9 @@ fn telemetry_mode(args: &[String]) -> Result<TelemetryMode, String> {
         );
     }
     if demo && (hosts.is_some() || federation_dir.is_some()) {
-        return Err("--demo is synthetic and cannot be combined with --hosts or --federation".into());
+        return Err(
+            "--demo is synthetic and cannot be combined with --hosts or --federation".into(),
+        );
     }
     if demo && extras != sensors::Extras::default() {
         return Err("--demo is synthetic and runs neither docker nor network requests".into());
@@ -308,6 +310,9 @@ Both views: C cycles colour theme (Midnight/Obsidian/Amber/Frost), ! lists alert
 
   --demo     synthetic fixture; activity demo never opens agent histories
   --hosts    hosts file to watch (default $XDG_CONFIG_HOME/systemscape/hosts.toml, if present)
+  --federation DIR  watch the hosts whose frames a Stratum telemetry daemon keeps in DIR
+             (<name>.json, <name>.history.jsonl); read only while on screen, which is
+             what tells the daemon someone is watching
   --alerts   alert rules file (default $XDG_CONFIG_HOME/systemscape/alerts.toml, if present)
   --record   append this machine's 150 s slots to $XDG_STATE_HOME/systemscape/telemetry.jsonl
              (the only file SystemScape writes; 14 days kept)
