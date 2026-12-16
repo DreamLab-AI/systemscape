@@ -61,6 +61,10 @@ its usual band.
 
 To reproduce these captures, see [screenshots](docs/SCREENSHOTS.md).
 
+## Stratum federation
+
+Run `systemscape --federation /run/telemetry` to compare the machines in the mounted feed. To start with the 3D sensor ridges, run `SYSTEMSCAPE_FEDERATION_VIEW=3d systemscape --federation /run/telemetry`. Press `v` to switch between comparison and the selected host, `Tab` to change hosts, and `f` for flat detail. A small pane may use the flat view automatically.
+
 ## Agent activity
 
 ```sh

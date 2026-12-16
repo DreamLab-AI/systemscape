@@ -311,6 +311,7 @@ Both views: C cycles colour theme (Midnight/Obsidian/Amber/Frost), ! lists alert
   --demo     synthetic fixture; activity demo never opens agent histories
   --hosts    hosts file to watch (default $XDG_CONFIG_HOME/systemscape/hosts.toml, if present)
   --federation DIR  watch the hosts whose frames a Stratum telemetry daemon keeps in DIR
+                    set SYSTEMSCAPE_FEDERATION_VIEW=3d to start on ridges, v toggles comparison
              (<name>.json, <name>.history.jsonl); read only while on screen, which is
              what tells the daemon someone is watching
   --alerts   alert rules file (default $XDG_CONFIG_HOME/systemscape/alerts.toml, if present)

@@ -2226,8 +2226,17 @@ impl HostBar<'_> {
     }
 }
 
+// Stratum workspaces open on the ridges. Preserve comparison as the
+// default for existing standalone federation launchers.
+fn start_in_comparison(directory: bool, view: Option<&str>) -> bool {
+    directory && view != Some("3d")
+}
+
 pub fn run(options: Options) -> std::io::Result<()> {
-    let start_compare = options.federation_dir.is_some();
+    let start_compare = start_in_comparison(
+        options.federation_dir.is_some(),
+        std::env::var("SYSTEMSCAPE_FEDERATION_VIEW").ok().as_deref(),
+    );
     let mut files: Vec<hosts::FileHost> = Vec::new();
     let federation: Option<Federation> = if options.demo {
         None // the demo is synthetic and never connects anywhere
@@ -3390,6 +3399,14 @@ mod tests {
             wide.contains("pid 48213"),
             "an unresolved process shows as its PID"
         );
+    }
+
+    #[test]
+    fn initial_view_is_configurable_only_for_federation() {
+        assert!(start_in_comparison(true, None));
+        assert!(start_in_comparison(true, Some("compare")));
+        assert!(!start_in_comparison(true, Some("3d")));
+        assert!(!start_in_comparison(false, Some("compare")));
     }
 
     #[test]
