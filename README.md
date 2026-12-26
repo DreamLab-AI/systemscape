@@ -10,6 +10,8 @@ agent activity shows who worked on what, with selectable records and their sourc
 Both use [gemini-engine](https://github.com/renpenguin/gemini-engine) and run locally.
 The repository was previously named `thermal3d`; the binary remains `systemscape`.
 
+**Watch a Stratum federation.** Open a mounted telemetry feed with `systemscape --federation /run/telemetry`. Compare hosts, press `Tab` to select one and `v` to inspect its sensors. Set `SYSTEMSCAPE_FEDERATION_VIEW=3d` to start directly on the sensor ridges.
+
 ## Screenshots
 
 These are captures of the running application in 200×65 tmux panes. Activity
