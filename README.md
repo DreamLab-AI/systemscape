@@ -63,6 +63,12 @@ its usual band.
 
 To reproduce these captures, see [screenshots](docs/SCREENSHOTS.md).
 
+## Investigate a slow build
+
+Start with the host comparison. Select the machine running the build and look for the interval when load changed. In the activity replay, move the cut-off through that same interval. A second session editing the same file is a reason to compare the two diffs. A busy machine alone cannot identify which job caused a delay.
+
+Open [Codescape](https://github.com/DreamLab-AI/codescape) to see which callers depend on the changed symbol. SystemScape reads activity and telemetry. Codescape needs its own source graph.
+
 ## Stratum federation
 
 Run `systemscape --federation /run/telemetry` to compare the machines in the mounted feed. To start with the 3D sensor ridges, run `SYSTEMSCAPE_FEDERATION_VIEW=3d systemscape --federation /run/telemetry`. Press `v` to switch between comparison and the selected host, `Tab` to change hosts, and `f` for flat detail. A small pane may use the flat view automatically.
@@ -487,10 +493,10 @@ hardware temperatures depend on which `/sys/class/hwmon` entries the runtime
 exposes. Missing sources degrade gracefully. Disk and network rates derive
 from container-visible `/proc/diskstats` and `/proc/net/dev` counters.
 
-[DreamLab Agentbox](https://github.com/DreamLab-AI/agentbox) bakes SystemScape
+The retired Agentbox environment baked SystemScape
 into its Nix-built runtime. The System pane starts zoomed to the ridges; tmux prefix then `z` reveals
 `btm` alongside for live attribution; the Activity window runs `systemscape --activity`.
-Agentbox mounts an operator's hosts file read-only and links it to the default
+Agentbox mounted an operator's hosts file read-only and linked it to the default
 path, so the System pane shows other machines without extra flags.
 
 Inside a container, the viewer needs an `ssh` client and a key the remote host
