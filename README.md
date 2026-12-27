@@ -1,16 +1,20 @@
+<p align="center">
+  <img src="hero.gif" width="100%" alt="SystemScape — 3D terminal hardware telemetry ridges and session-city activity views">
+</p>
+
+<div align="center">
+
 # SystemScape
 
-**Interactive 3D system telemetry and agent work history for your terminal.**
+### Interactive 3D system telemetry and agent work history for your terminal
 
-Telemetry can cover several machines at once: list them in a hosts file and
-SystemScape reads each one's sensors over SSH (see [Other machines](#other-machines)).
+**Rust** · **Apache-2.0** · **`v0.5.1`** · **Stratum federation feeds** · **SSH multi-host probes**
 
-SystemScape has two views: hardware telemetry shows what changed together;
-agent activity shows who worked on what, with selectable records and their sources.
-Both use [gemini-engine](https://github.com/renpenguin/gemini-engine) and run locally.
-The repository was previously named `thermal3d`; the binary remains `systemscape`.
+[Screenshots](#screenshots) · [Stratum federation](#stratum-federation) · [Agent activity](#agent-activity) · [System telemetry](#system-telemetry) · [VisionFlow](#where-systemscape-sits-in-visionflow) · [Build & run](#build--run)
 
-**Watch a Stratum federation.** Open a mounted telemetry feed with `systemscape --federation /run/telemetry`. Compare hosts, press `Tab` to select one and `v` to inspect its sensors. Set `SYSTEMSCAPE_FEDERATION_VIEW=3d` to start directly on the sensor ridges.
+</div>
+
+SystemScape gives your terminal two correlated 3D views powered by [gemini-engine](https://github.com/renpenguin/gemini-engine): **hardware telemetry** (labelled ridges of CPU, per-GPU, power, memory, disk and network channels) and **agent activity** (a session city of projects, delegation arcs, shared-file roads and record-by-record replays). Monitor the local machine, multiple hosts over SSH, or a mounted [Stratum](https://github.com/DreamLab-AI/stratum) federation feed (`systemscape --federation /run/telemetry`). *(Previously named `thermal3d`; the binary is `systemscape`.)*
 
 ## Screenshots
 
@@ -63,15 +67,9 @@ its usual band.
 
 To reproduce these captures, see [screenshots](docs/SCREENSHOTS.md).
 
-## Investigate a slow build
-
-Start with the host comparison. Select the machine running the build and look for the interval when load changed. In the activity replay, move the cut-off through that same interval. A second session editing the same file is a reason to compare the two diffs. A busy machine alone cannot identify which job caused a delay.
-
-Open [Codescape](https://github.com/DreamLab-AI/codescape) to see which callers depend on the changed symbol. SystemScape reads activity and telemetry. Codescape needs its own source graph.
-
 ## Stratum federation
 
-Run `systemscape --federation /run/telemetry` to compare the machines in the mounted feed. To start with the 3D sensor ridges, run `SYSTEMSCAPE_FEDERATION_VIEW=3d systemscape --federation /run/telemetry`. Press `v` to switch between comparison and the selected host, `Tab` to change hosts, and `f` for flat detail. A small pane may use the flat view automatically.
+Run `systemscape --federation /run/telemetry` to compare peers in a mounted [Stratum](https://github.com/DreamLab-AI/stratum) (`0.1.0-alpha.31`) federation feed. Set `SYSTEMSCAPE_FEDERATION_VIEW=3d` to open directly on the 3D sensor ridges; press `v` to toggle host comparison vs selected host, `Tab` to switch hosts, and `f` for flat detail.
 
 ## Agent activity
 
@@ -518,6 +516,15 @@ Telemetry settings are constants at the top of `src/telemetry.rs`:
 
 Channel scales and hues are in `Channel::norm` and `Channel::hue`; the flight
 path is in `render`.
+
+## Where SystemScape sits in VisionFlow
+
+| Sibling | Relationship |
+|---|---|
+| [VisionFlow](https://github.com/DreamLab-AI/VisionFlow) | Ecosystem canon and compatibility records |
+| [Stratum](https://github.com/DreamLab-AI/stratum) (`0.1.0-alpha.31`) | Emits opt-in federation telemetry feeds (`stratum-telemetry`) consumed via `systemscape --federation` and runs SystemScape inside coding/operator workspaces |
+| [Codescape](https://github.com/DreamLab-AI/codescape) | Complementary 3D code-graph explorer for tracing callers and blast radius behind active sessions |
+| [nostr-rust-forum](https://github.com/DreamLab-AI/nostr-rust-forum) (`1.0.0-beta.29`) | Shares the Stratum telemetry ecosystem alongside the federated BBS/voice views |
 
 ## License
 
