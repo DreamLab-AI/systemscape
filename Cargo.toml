@@ -1,6 +1,7 @@
 [package]
 name = "systemscape"
-version = "0.5.1"
+version = "0.6.0"
+exclude = ["hero.gif", "docs/*.gif", "docs/*.png"]
 edition = "2021"
 description = "Interactive 3D system telemetry and agent work history in the terminal"
 license = "Apache-2.0"
@@ -15,7 +16,13 @@ serde = { version = "1", features = ["derive"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 walkdir = "2"
 toml = { version = "0.8", default-features = false, features = ["parse"] }
+tgk-protocol = { version = "=0.2.1", optional = true }
+tgk-term = { version = "=0.2.1", optional = true }
+miniz_oxide = { version = "0.9.1", optional = true }
 
 [profile.release]
 strip = true
 lto = true
+
+[features]
+tgk = ["dep:tgk-protocol", "dep:tgk-term", "dep:miniz_oxide"]

@@ -52,7 +52,14 @@ pub fn mix(a: Rgb, b: Rgb, t: f64) -> Rgb {
 /// Samples per output pixel along each axis. The scene is rasterised at this
 /// multiple and box-filtered down, so an edge pixel takes the blend of what it
 /// partly covers instead of snapping from one colour to the next.
-const SAMPLES: usize = 2;
+fn sample_scale() -> usize {
+    // The probe runs between frames, before the first focused scene.
+    #[cfg(feature = "tgk")]
+    if crate::tgk::active() {
+        return 4;
+    }
+    2
+}
 
 /// Visual colour themes shared across Telemetry and Activity views (`C` key).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -165,6 +172,10 @@ impl Theme {
     }
 }
 
+pub(crate) trait SceneCells {
+    fn append(&self, line: &mut String, row: usize, start: usize, end: usize);
+}
+
 pub struct PixelCanvas {
     pub width: usize,
     pub rows: usize,
@@ -176,7 +187,8 @@ pub struct PixelCanvas {
 impl PixelCanvas {
     /// A canvas of `width` × `rows` cells filled with a vertical gradient.
     pub fn new(width: usize, rows: usize, top: Rgb, bottom: Rgb) -> Self {
-        let (sample_width, sample_height) = (width * SAMPLES, rows * 2 * SAMPLES);
+        let scale = sample_scale();
+        let (sample_width, sample_height) = (width * scale, rows * 2 * scale);
         let mut samples = Vec::with_capacity(sample_width * sample_height);
         for y in 0..sample_height {
             let shade = mix(top, bottom, y as f64 / sample_height.max(2) as f64);
@@ -200,7 +212,8 @@ impl PixelCanvas {
         foreground: Rgb,
         horizon_frac: f64,
     ) -> Self {
-        let (sw, sh) = (width * SAMPLES, rows * 2 * SAMPLES);
+        let scale = sample_scale();
+        let (sw, sh) = (width * scale, rows * 2 * scale);
         let mut samples = Vec::with_capacity(sw * sh);
         let h_y = (sh as f64 * horizon_frac).max(1.0);
         let cx = sw as f64 * 0.5;
@@ -242,9 +255,10 @@ impl PixelCanvas {
         if pivot_row == 0 || band_rows == 0 || pivot_row >= self.rows {
             return;
         }
-        let stride = self.width * SAMPLES;
-        let pivot_sy = pivot_row * 2 * SAMPLES;
-        let band_sy = (band_rows * 2 * SAMPLES).min(self.rows * 2 * SAMPLES - pivot_sy);
+        let scale = sample_scale();
+        let stride = self.width * scale;
+        let pivot_sy = pivot_row * 2 * scale;
+        let band_sy = (band_rows * 2 * scale).min(self.rows * 2 * scale - pivot_sy);
         if band_sy == 0 {
             return;
         }
@@ -278,36 +292,40 @@ impl PixelCanvas {
 
     /// Sample-surface size of a canvas of `width` × `rows` cells.
     pub fn samples_for(width: usize, rows: usize) -> (usize, usize) {
-        (width * SAMPLES, rows * 2 * SAMPLES)
+        let scale = sample_scale();
+        (width * scale, rows * 2 * scale)
     }
 
     /// The text cell (column, row) containing a sample position.
     pub fn cell_of(sample: Vec2D) -> (i64, i64) {
+        let scale = sample_scale();
         (
-            sample.x.div_euclid(SAMPLES as i64),
-            sample.y.div_euclid(2 * SAMPLES as i64),
+            sample.x.div_euclid(scale as i64),
+            sample.y.div_euclid(2 * scale as i64),
         )
     }
 
     /// Average the block of samples behind output pixel (`x`, `y`).
     fn pixel(&self, x: usize, y: usize) -> Rgb {
-        let stride = self.width * SAMPLES;
+        let scale = sample_scale();
+        let stride = self.width * scale;
         let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
-        for sy in 0..SAMPLES {
-            for sx in 0..SAMPLES {
-                let s = self.samples[(y * SAMPLES + sy) * stride + x * SAMPLES + sx];
+        for sy in 0..scale {
+            for sx in 0..scale {
+                let s = self.samples[(y * scale + sy) * stride + x * scale + sx];
                 r += u32::from(s.0);
                 g += u32::from(s.1);
                 b += u32::from(s.2);
             }
         }
-        let n = (SAMPLES * SAMPLES) as u32;
+        let n = (scale * scale) as u32;
         ((r / n) as u8, (g / n) as u8, (b / n) as u8)
     }
 
     /// Paint whole text rows `from..to` one colour, as a backdrop for text.
     pub fn fill_rows(&mut self, from: usize, to: usize, colour: Rgb) {
-        let per_row = self.width * SAMPLES * 2 * SAMPLES;
+        let scale = sample_scale();
+        let per_row = self.width * scale * 2 * scale;
         let end = (to.min(self.rows) * per_row).min(self.samples.len());
         let start = (from * per_row).min(end);
         self.samples[start..end].fill(colour);
@@ -324,14 +342,15 @@ impl PixelCanvas {
         colour: Rgb,
         alpha: f64,
     ) {
-        let x0 = col.clamp(0, self.width as i64) as usize * SAMPLES;
-        let x1 = (col + width).clamp(0, self.width as i64) as usize * SAMPLES;
-        let y0 = row.clamp(0, self.rows as i64) as usize * 2 * SAMPLES;
-        let y1 = (row + height).clamp(0, self.rows as i64) as usize * 2 * SAMPLES;
+        let scale = sample_scale();
+        let x0 = col.clamp(0, self.width as i64) as usize * scale;
+        let x1 = (col + width).clamp(0, self.width as i64) as usize * scale;
+        let y0 = row.clamp(0, self.rows as i64) as usize * 2 * scale;
+        let y1 = (row + height).clamp(0, self.rows as i64) as usize * 2 * scale;
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        let stride = self.width * SAMPLES;
+        let stride = self.width * scale;
         for sy in y0..y1 {
             let row_start = sy * stride;
             for sx in x0..x1 {
@@ -412,11 +431,43 @@ impl PixelCanvas {
 
     /// One ANSI string per terminal row, each covering the full width.
     pub fn rows(&self) -> Vec<String> {
+        self.text_rows(None)
+    }
+
+    pub fn scene_rows(&self) -> Vec<String> {
+        #[cfg(feature = "tgk")]
+        if let Some(image) =
+            crate::tgk::image(self.width, self.rows, self.sample_dims(), &self.samples)
+        {
+            let mut rows = self.text_rows(Some(&image));
+            rows[0].insert_str(0, &image.upload);
+            return rows;
+        }
+        self.rows()
+    }
+
+    fn text_rows(&self, image: Option<&dyn SceneCells>) -> Vec<String> {
         let mut out = Vec::with_capacity(self.rows);
         for row in 0..self.rows {
             let mut line = String::with_capacity(self.width * 12);
             let (mut fg, mut bg): (Option<Rgb>, Option<Rgb>) = (None, None);
+            let mut next = 0;
             for x in 0..self.width {
+                if x < next {
+                    continue;
+                }
+                if let Some(image) = image {
+                    let cells = &self.text[row * self.width..(row + 1) * self.width];
+                    if cells[x].is_none() {
+                        next = (x + 1..self.width)
+                            .find(|&i| cells[i].is_some())
+                            .unwrap_or(self.width);
+                        image.append(&mut line, row, x, next);
+                        fg = None;
+                        bg = None;
+                        continue;
+                    }
+                }
                 let top = self.pixel(x, row * 2);
                 let bottom = self.pixel(x, row * 2 + 1);
                 let (glyph, want_fg, want_bg) = match self.text[row * self.width + x] {

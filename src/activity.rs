@@ -1740,7 +1740,7 @@ fn render_city(
         ),
         MUTED,
     );
-    canvas.rows()
+    canvas.scene_rows()
 }
 
 /// The detail view: every session of the day, then every record of the
@@ -2297,6 +2297,8 @@ pub fn run(args: &[String]) -> io::Result<()> {
             dirty = true;
             next_poll = Instant::now();
         }
+        #[cfg(feature = "tgk")]
+        sight.probe_graphics()?;
         let visible = sight.visible();
         // Leaving the screen, rules stop: their tmux option must not go stale.
         if frames.sight(visible, Instant::now()) == Some(false) {

@@ -21,6 +21,8 @@ mod pixels;
 mod report;
 mod sensors;
 mod telemetry;
+#[cfg(feature = "tgk")]
+mod tgk;
 
 /// Restore terminal state on normal exit, errors and unwinding.
 struct Terminal;
@@ -53,6 +55,8 @@ impl Drop for Terminal {
             execute,
             terminal::{disable_raw_mode, LeaveAlternateScreen},
         };
+        #[cfg(feature = "tgk")]
+        tgk::finish();
         let _ = disable_raw_mode();
         let _ = execute!(
             std::io::stdout(),
@@ -76,6 +80,8 @@ pub(crate) struct Sight {
     visible: bool,
     focused: bool,
     checked: std::time::Instant,
+    #[cfg(feature = "tgk")]
+    probed: bool,
 }
 
 impl Sight {
@@ -85,9 +91,22 @@ impl Sight {
             visible: true,
             focused: true,
             checked: std::time::Instant::now(),
+            #[cfg(feature = "tgk")]
+            probed: false,
         };
         sight.ask_tmux();
         sight
+    }
+
+    // tmux discards passthrough from hidden tabs. Defer the one-shot probe
+    // until this pane can receive the client response, between input polls.
+    #[cfg(feature = "tgk")]
+    fn probe_graphics(&mut self) -> std::io::Result<()> {
+        if self.focused() && !self.probed {
+            self.probed = true;
+            tgk::start()?;
+        }
+        Ok(())
     }
 
     /// On screen: keep data current and draw it.
@@ -178,6 +197,10 @@ impl FrameBuffer {
             if resized || self.front.get(y) != Some(row) {
                 output.push_str(&format!("\x1b[{};1H\x1b[0m{row}", y + 1));
             }
+        }
+        #[cfg(feature = "tgk")]
+        if let Some(status) = crate::tgk::status(&back, dims) {
+            output.push_str(&format!("\x1b[{};1H\x1b[0;2m\x1b[K{status}", dims.1 + 1));
         }
         output.push_str("\x1b[0m\x1b[?2026l");
         let mut stdout = std::io::stdout().lock();
@@ -332,6 +355,7 @@ Both views: C cycles colour theme (Midnight/Obsidian/Amber/Frost), ! lists alert
   --mcp      read-only MCP server on stdio for agents
   --metrics  OpenMetrics endpoint at ADDR (loopback unless --metrics-allow-remote)
   --help     show this help
+  --renderers  list compiled renderers
   --version  print version";
 
 type Mode = fn(&[String]) -> std::io::Result<()>;
@@ -349,6 +373,17 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("systemscape {}\n\n{}", env!("CARGO_PKG_VERSION"), HELP);
+        return;
+    }
+    if args.len() == 2 && args[1] == "--renderers" {
+        println!(
+            "{}",
+            if cfg!(feature = "tgk") {
+                "ansi tgk"
+            } else {
+                "ansi"
+            }
+        );
         return;
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {

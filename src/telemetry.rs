@@ -1717,7 +1717,7 @@ fn render_with_opts(
         )
     };
     canvas.label(1, dims.1 as i64 - 1, &footer, MUTED);
-    canvas.rows()
+    canvas.scene_rows()
 }
 
 fn format_scrub_offset(back: usize, slot_secs: f64) -> String {
@@ -2398,6 +2398,8 @@ pub fn run(options: Options) -> std::io::Result<()> {
             dirty = true;
         }
         let back = sight.tick();
+        #[cfg(feature = "tgk")]
+        sight.probe_graphics()?;
         let visible = sight.visible();
         // Frame files are read only on screen: a read is the demand signal
         // that keeps the federation sending this host's frames.

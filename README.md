@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="hero.gif" width="100%" alt="SystemScape — 3D terminal hardware telemetry ridges and session-city activity views">
+  <img src="https://raw.githubusercontent.com/DreamLab-AI/systemscape/v0.6.0/hero.gif" width="100%" alt="SystemScape telemetry and session city">
 </p>
 
 <div align="center">
@@ -8,7 +8,7 @@
 
 ### Interactive 3D system telemetry and agent work history for your terminal
 
-**Rust** · **Apache-2.0** · **`v0.5.1`** · **Stratum federation feeds** · **SSH multi-host probes**
+**Rust** · **Apache-2.0** · **`v0.6.0`** · **Stratum federation feeds** · **SSH multi-host probes**
 
 [Screenshots](#screenshots) · [Stratum federation](#stratum-federation) · [Agent activity](#agent-activity) · [System telemetry](#system-telemetry) · [VisionFlow](#where-systemscape-sits-in-visionflow) · [Build & run](#build--run)
 
@@ -18,10 +18,10 @@ SystemScape gives your terminal two correlated 3D views powered by [gemini-engin
 
 ## Screenshots
 
-These are captures of the running application in 200×65 tmux panes. Activity
-uses synthetic records; telemetry uses a synthetic history with live NOW readings.
-The red line at the top of some captures is the alert banner raised by the
-demo's built-in rules.
+These stills show the demo in a 180×54 tmux pane in Kitty. The 3D views
+use [TGK](https://github.com/terminal-graphics/tgk) for graphics and terminal
+text for labels. The flat views and replay GIF use ANSI. The red banner
+shows alerts from the demo rules.
 
 **Agent work in 3D** — a city of recorded work. Each district is a project,
 each tower a session, each floor a recorded action coloured by what it was.
@@ -431,6 +431,28 @@ not claim:
 - **Render rate**: telemetry targets 18 FPS and writes only rows that changed.
 
 ## Build & run
+
+For Linux x86-64 the [0.6.0 release](https://github.com/DreamLab-AI/systemscape/releases/tag/v0.6.0)
+includes a static binary with both renderers and a SHA-256 checksum.
+To install from crates.io with Rust 1.100 or newer, run
+
+```sh
+cargo install systemscape --version '=0.6.0' --locked --features tgk
+systemscape --renderers
+SYSTEMSCAPE_RENDERER=tgk systemscape --demo
+SYSTEMSCAPE_RENDERER=tgk systemscape --activity --demo
+```
+
+Set `SYSTEMSCAPE_RENDERER=tgk` to try inline graphics the first time a
+monitor has focus. In tmux, enable `allow-passthrough` and true colour.
+If the terminal does not answer the probe, SystemScape uses half blocks.
+The last line shows which renderer is active. A terminal must also draw
+Kitty Unicode placeholders correctly. If labels appear without an image,
+restart with `SYSTEMSCAPE_RENDERER=ansi`. The default build uses ANSI.
+See the [renderer notes](docs/tgk-trial.md) for limits and measurements.
+
+To build from a checkout, add `--features tgk` to the build command for
+both renderers.
 
 ```sh
 cargo build --release

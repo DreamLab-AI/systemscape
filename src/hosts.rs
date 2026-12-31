@@ -1002,7 +1002,8 @@ mod tests {
         assert!(
             matches!(next(&missing), Report::Link(Link::Down(why)) if why.starts_with("cannot start"))
         );
-        let old = Remote::spawn(host("echo '{\"v\":7}'; sleep 30"));
+        // Replace the shell so killing the fake probe also closes stderr on dash.
+        let old = Remote::spawn(host("echo '{\"v\":7}'; exec sleep 30"));
         assert!(matches!(next(&old), Report::Link(Link::Connecting)));
         assert!(matches!(next(&old), Report::Link(Link::Down(why)) if why.contains("protocol v7")));
     }

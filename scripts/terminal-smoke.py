@@ -22,7 +22,8 @@ def capture():
 def start(command):
     """New session plus a control-mode client, so the pane counts as on screen."""
     tmux('new-session', '-d', '-s', 'test', '-x', '120', '-y', '40', command)
-    tmux('set', '-g', 'window-size', 'manual')
+    # resize-window below sets manual sizing for test:0 only. Setting it
+    # globally can crash tmux 3.3a when the control client adds a window.
     tmux('set', '-g', 'focus-events', 'on')
     client = subprocess.Popen(['tmux', '-L', socket, '-C', 'attach', '-t', 'test'],
                               stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
